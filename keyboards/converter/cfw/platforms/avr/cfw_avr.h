@@ -43,11 +43,30 @@
 // │  The RP2040 backend is "better" but the AVR backend is "first."  │
 // └─────────────────────────────────────────────────────────────────┘
 //
-// PIN INTERRUPT SETUP:
-// The ATmega32U4 (Pro Micro) has INT0-INT3 plus PCINT0-7 for pin
-// change interrupts. Most converter designs use INT0 or INT1 for the
-// PS/2 clock line (falling edge trigger). The ISR fires on each
-// falling clock edge and samples the data line.
+// PIN INTERRUPT & DUAL-PS/2 SETUP (ATmega32U4 @ 16 MHz):
+// The ATmega32U4 provides four external interrupts (INT0-INT3 on PD0-PD3),
+// PCINT0-7, and a synchronous hardware USART1 (XCK1=PD5, RXD1=PD2).
+//   - Keyboard channel: INT1 on PD1 (falling edge), DATA on PD0.
+//     At 10-16.7 kHz PS/2 clock (480-800 CPU cycles per half-cycle), a C ISR
+//     runs in ~60-90 cycles (~4-6us), leaving generous margin with LUFA USB.
+//   - Optional second PS/2 channel (TrackPoint / mouse):
+//       * PS2_DRIVER=interrupt (default): INT3 on PD3 + DATA on PD2 — all four
+//         PD0-PD3 pins are broken out on a stock Pro Micro header, with zero
+//         busy-wait stalls and full Remote + Stream Mode support.
+//       * PS2_DRIVER=usart: hardware USART1 (XCK1=PD5, RXD1=PD2) shifts all
+//         11 bits in silicon and interrupts only once per byte (ideal on
+//         Teensy 2.0 / Elite-C / custom boards where PD5 is broken out; on a
+//         stock Pro Micro PD5 is wired to TXLED).
+//       * PS2_DRIVER=busywait: polling fallback on any two pins (Remote Mode).
+//
+// TIMING & PRIOR ART (TMK / Hasu):
+// Jun Wako's (Hasu's) classic TMK converters pioneered AVR keyboard conversion
+// and used cycle-counted AVR assembly/nop loops for tight pulse-width protocols
+// such as Apple ADB (35us vs 65us cells), XT, and software-USB targets where C
+// loop overhead varies across GCC versions and optimization levels. CFW builds
+// on those lessons while staying portable across AVR/STM32/RP2040 by using
+// hardware microsecond timers (Timer0 CTC OCF0A on AVR, DWT on STM32, 64-bit
+// timer/PIO on RP2040) rather than compiler-sensitive delay loops.
 //
 // OPEN-COLLECTOR EMULATION:
 // AVR GPIOs aren't true open-drain. We simulate it:

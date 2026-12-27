@@ -122,7 +122,7 @@ command reply are sorted into `msg_buffer` and never dropped.
 |--------|-------------|-------------------------------|-------------------------------------------|-----------------|--------------|
 | `converter/cfw/rp2040` | RP2040 (Pi Pico, KB2040, Waveshare RP2040-Zero) | `GP20` / `GP21` *(CLOCK must be DATA + 1)* | `GP18` / `GP19` *(CLOCK must be DATA + 1)* | PIO1 + RP_DMA + Core 1 | `vendor` (PIO0) |
 | `converter/cfw/stm32` | STM32F411 (WeAct Black Pill v3) | `B12` / `B13` | `B14` / `B15` | ChibiOS PAL EXTI + native open-drain + DWT 1 µs | `busywait` (Remote Mode) |
-| `converter/cfw/avr` | ATmega32U4 (Pro Micro) | `D0` / `D1` (`INT1`) | `D2` / `D3` | INT1 ISR + 32B ring + Timer0 CTC `OCF0A` | `busywait` (Remote Mode) |
+| `converter/cfw/avr` | ATmega32U4 (Pro Micro / Elite-C / Teensy 2.0) | `D0` / `D1` (`INT1`) | `D2` / `D3` (`INT3`) or `D2` / `D5` (`USART1`) | INT1 ISR + 32B ring + Timer0 CTC `OCF0A` | `interrupt` *(default)*, `usart`, or `busywait` |
 
 ### Electrical Notes
 
@@ -172,9 +172,10 @@ make converter/cfw/rp2040:default ibm_trackpoint_mode=yes CFW_POWER_PIN=GP16
 # RP2040 with generic PS/2 mouse (stream mode on PIO0)
 make converter/cfw/rp2040:default CFW_PS2_MOUSE_ENABLE=yes
 
-# IBM TrackPoint mode on STM32 Black Pill or AVR Pro Micro
+# IBM TrackPoint mode on STM32 Black Pill or AVR (Pro Micro INT3 / Elite-C USART1)
 make converter/cfw/stm32:default ibm_trackpoint_mode=yes
 make converter/cfw/avr:default ibm_trackpoint_mode=yes
+make converter/cfw/avr:default ibm_trackpoint_mode=yes PS2_DRIVER=usart
 
 # Keyboard-only builds across all 3 MCU families
 make converter/cfw/rp2040:default
@@ -188,43 +189,56 @@ make converter/cfw/avr:default CFW_CONVERTER=ibm5291
 
 ---
 
-## Dual PS/2 on ATmega32U4: Feasibility & AVR Timing Notes
+## Dual PS/2 on ATmega32U4: Feasibility, Hardware Options & Prior Art
 
-**Can a 16 MHz ATmega32U4 (Pro Micro) handle two PS/2 interfaces?**
-**Yes — with trade-offs depending on the second channel's driver:**
+**Can a 16 MHz ATmega32U4 handle two PS/2 interfaces (keyboard + TrackPoint)?**
+**Yes.** The ATmega32U4 has four dedicated external interrupts (`INT0`–`INT3` on
+`PD0`–`PD3`) plus a synchronous hardware `USART1` (`XCK1` on `PD5`, `RXD1` on
+`PD2`), giving three clean options in `converter/cfw/avr`:
 
-1. **Current default (`INT1` ISR keyboard + `ps2_busywait` Remote Mode TrackPoint):**
-   - Fits comfortably in flash (~22.5 KB / 78% of ATmega32U4's 28 KB).
-   - Keyboard `INT1` ISR (~4–6 µs in C out of a 30–50 µs PS/2 clock half-cycle)
-     can preempt `ps2_busywait`, so keystrokes are buffered safely into the
-     32-byte ring buffer.
-   - **Trade-off:** Each Remote Mode mouse poll (`0xEB` + 4-byte response) takes
-     ~4–5 ms of busy-wait polling, lowering the main loop scan rate (~150–200 Hz
-     while active), and simultaneous keyboard `INT1` + LUFA USB interrupts can
-     occasionally cause a tight 50 µs `ps2_busywait` timeout to drop a single
-     mouse packet while typing and moving the TrackPoint at the same time.
-2. **Hardware-optimal AVR upgrade (`INT1` keyboard + hardware `USART1` TrackPoint):**
-   - The ATmega32U4 has a hardware synchronous `USART1` (`XCK1` on `PD5`, `RXD1`
-     on `PD2`, `TXD1` on `PD3`) supported by QMK's `PS2_DRIVER = usart`.
-   - Offloading the TrackPoint to `USART1` reduces mouse interrupts from 11
-     bit-edges/byte to 1 byte-ready interrupt/ms and eliminates busy-wait stalls
-     entirely — making dual PS/2 completely solid on ATmega32U4 if you wire
-     mouse CLK to `D5` and DATA to `D2`.
-3. **Why RP2040 / STM32 are still cleaner for M4-1 / M13:**
-   - RP2040 runs keyboard on **PIO1 + DMA + Core 1** and TrackPoint on **PIO0**
-     with zero CPU bit-banging and zero USB jitter.
-   - STM32F411 (100 MHz, 512 KB flash, native open-drain, EXTI on every pin)
-     has >6× the CPU headroom of AVR.
+1. **`PS2_DRIVER=interrupt` *(default on AVR, works on stock Pro Micro)*:**
+   - Primary keyboard on `D0` (DATA) / `D1` (CLK, `INT1_vect`); secondary
+     TrackPoint/mouse on `D2` (DATA) / `D3` (CLK, `INT3_vect`).
+   - All four pins (`D0`–`D3`) are exposed on a standard Pro Micro header.
+   - Both channels are interrupt-driven with zero 4–5 ms busy-wait stalls and
+     support both `ibm_trackpoint_mode` (Remote Mode) and Stream Mode.
+   - At 10–16.7 kHz PS/2 clock (480–800 cycles per half-cycle at 16 MHz), each
+     C edge ISR runs in ~4–6 µs, leaving comfortable headroom alongside LUFA's
+     hardware USB ISRs.
+2. **`PS2_DRIVER=usart` *(hardware offload for Teensy 2.0 / Elite-C / custom ATmega32U4 PCBs)*:**
+   - Primary keyboard stays on `D0` / `D1` (`INT1_vect`); secondary
+     TrackPoint/mouse uses ATmega32U4's synchronous hardware `USART1` on `D2`
+     (`RXD1`, DATA) / `D5` (`XCK1`, CLK).
+   - Silicon shifts all 11 PS/2 bits and fires only **one** `USART1_RX_vect`
+     interrupt per completed byte (~1 ms) instead of 11 edge interrupts,
+     eliminating bit-level ISR contention completely.
+   - *Board note:* Stock SparkFun-layout Pro Micros wire `PD5` to the onboard
+     TX LED rather than the edge header, so `PS2_DRIVER=usart` is intended for
+     Teensy 2.0, Elite-C, Arduino Leonardo, or custom ATmega32U4 boards that
+     expose `D5`.
+3. **`PS2_DRIVER=busywait` *(fallback for arbitrary pins)*:**
+   - Uses polling on `D2`/`D3` (Remote Mode only). Works if `INT3`/`USART1` are
+     needed elsewhere, with the trade-off of ~4–5 ms polling time per mouse
+     report and occasional dropped mouse packets if keyboard `INT1` + USB ISRs
+     preempt a 50 µs busy-wait bit window.
 
-**About AVR assembly vs. C:**
-For PS/2 (10–16.7 kHz = 480–800 cycles per half-clock at 16 MHz) with LUFA
-hardware USB, a clean C ISR has plenty of timing margin. Hand-tuned AVR
-assembly (as in some classic TMK/Hasu drivers) mattered mainly for tighter
-pulse-width protocols like **ADB** (35 µs vs. 65 µs cells) or software-USB
-(V-USB) where C `wait_us(1)` polling loop overhead skews microsecond
-measurements across compiler versions. CFW avoids fragile assembly by using
-hardware timers (`TCNT0` CTC `OCF0A` on AVR, `DWT->CYCCNT` on STM32, 64-bit
-timer + PIO on RP2040).
+### AVR Timing Design & Respect for TMK (Hasu)
+
+Jun Wako's (Hasu's) TMK converter firmware laid the foundation for QMK's
+vintage keyboard converters. Its hand-tuned AVR assembly and cycle-counted
+`nop` loops were well-motivated engineering for their targets:
+- On **pulse-width-sensitive protocols** like Apple ADB (35 µs vs. 65 µs cells),
+  XT, or software-USB (V-USB) builds, naive C `wait_us(1)` polling loops suffer
+  from compiler-dependent loop overhead (port read + branch + 16-bit counter
+  decrement adds ~0.4–0.75 µs per iteration), which can skew timing across GCC
+  versions and `-Os`/`-O2` flags.
+- On **PS/2 with ATmega32U4 hardware USB (LUFA)**, the 30–50 µs clock
+  half-cycle gives a C ISR plenty of margin without needing assembly.
+
+CFW honors those same timing constraints while staying portable across AVR,
+STM32, and RP2040 by measuring intervals with hardware timers (`TCNT0` CTC
+`OCF0A` on AVR, `DWT->CYCCNT` on STM32, and 64-bit hardware timer + PIO on
+RP2040) instead of compiler-sensitive C delay loops.
 
 ---
 
