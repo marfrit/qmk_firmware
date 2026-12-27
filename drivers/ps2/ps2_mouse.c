@@ -28,7 +28,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 /* ============================= MACROS ============================ */
 
-static report_mouse_t mouse_report = {};
+static report_mouse_t mouse_report     = {};
+static bool           ps2_mouse_active = true;
 
 static inline void ps2_mouse_print_report(report_mouse_t *mouse_report);
 static inline void ps2_mouse_convert_report_to_hid(report_mouse_t *mouse_report);
@@ -44,7 +45,18 @@ void ps2_mouse_init(void) {
 
     wait_ms(PS2_MOUSE_INIT_DELAY); // wait for powering up
 
-    PS2_MOUSE_SEND(PS2_MOUSE_RESET, "ps2_mouse_init: sending reset");
+    uint8_t reset_ack = ps2_host_send(PS2_MOUSE_RESET);
+    if (reset_ack != PS2_ACK) {
+        wait_ms(100);
+        reset_ack = ps2_host_send(PS2_MOUSE_RESET);
+    }
+    if (reset_ack != PS2_ACK) {
+        if (debug_mouse) {
+            xprintf("ps2_mouse_init: no ACK on reset (0x%02X, err=0x%02X), disabling mouse polling\n", reset_ack, ps2_error);
+        }
+        ps2_mouse_active = false;
+        return;
+    }
 
     PS2_MOUSE_RECEIVE("ps2_mouse_init: read BAT");
     PS2_MOUSE_RECEIVE("ps2_mouse_init: read DevID");
@@ -74,6 +86,8 @@ __attribute__((weak)) void ps2_mouse_moved_user(report_mouse_t *mouse_report) {}
 void ps2_mouse_task(void) {
     static uint8_t buttons_prev = 0;
     extern int     tp_buttons;
+
+    if (!ps2_mouse_active) return;
 
     /* receives packet from mouse */
 #ifdef PS2_MOUSE_USE_REMOTE_MODE

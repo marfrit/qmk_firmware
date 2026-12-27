@@ -56,6 +56,15 @@ static cfw_avr_ctx_t cfw_plat_ctx;
 
 static cfw_wire_t cfw_wire;
 
+void keyboard_pre_init_kb(void) {
+#if defined(CFW_POWER_PIN)
+    gpio_set_pin_output(CFW_POWER_PIN);
+    gpio_write_pin_high(CFW_POWER_PIN);
+    wait_ms(CFW_POWER_ON_DELAY_MS);
+#endif
+    keyboard_pre_init_user();
+}
+
 void matrix_init_custom(void) {
 #if defined(CFW_CONVERTER_IBM5291)
     memset(&cfw_wire, 0, sizeof(cfw_wire));
