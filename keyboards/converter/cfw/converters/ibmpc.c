@@ -31,23 +31,21 @@
 
 // Forward declarations
 static uint8_t cs2_e0code(uint8_t code);
-static uint8_t translate_5576_cs2(uint8_t code, uint16_t kb_id);
-static uint8_t translate_5576_cs2_e0(uint8_t code, uint16_t kb_id);
 
 // --- Scan Code Set 2 → UNIMAP ---
 // Index: raw Set 2 scan code (0x00-0x7F)
 // Value: UNIMAP position (row*16 + col) or U_NO
+// Canonical UNIMAP: 0x04..0x67 = USB HID, 0x4D=END, 0x65=APP,
+// 0x78=LCTL, 0x79=LSFT, 0x7A=LALT, 0x7B=LGUI, 0x7C=RCTL, 0x7D=RSFT, 0x7E=RALT, 0x7F=RGUI
 static const uint8_t unimap_cs2[128] = {
-    // Directly from pio_ps2_converter.c unimap_cs2 table
-    // Flattened from 8x16 to linear: unimap_cs2[row][col] → unimap_cs2_flat[row*16+col]
     // Row 0 (codes 0x00-0x0F)
     0x48, 0x42, 0x40, 0x3E, 0x3C, 0x3A, 0x3B, 0x45,
-    0x68, 0x43, 0x41, 0x3F, 0x3D, 0x2B, 0x35, 0x0F,
+    0x68, 0x43, 0x41, 0x3F, 0x3D, 0x2B, 0x35, 0x7E,
     // Row 1 (codes 0x10-0x1F)
-    0x69, 0x7A, 0x79, 0x00, 0x78, 0x14, 0x1E, 0x7B,
-    0x6A, 0x7C, 0x1D, 0x16, 0x04, 0x1A, 0x1F, 0x7F,
+    0x69, 0x7A, 0x79, 0x00, 0x78, 0x14, 0x1E, 0x7C,
+    0x6A, 0x7B, 0x1D, 0x16, 0x04, 0x1A, 0x1F, 0x7F,
     // Row 2 (codes 0x20-0x2F)
-    0x6B, 0x06, 0x1B, 0x07, 0x08, 0x21, 0x20, 0x65,
+    0x6B, 0x06, 0x1B, 0x07, 0x08, 0x21, 0x20, 0x4D,
     0x6C, 0x2C, 0x19, 0x09, 0x17, 0x15, 0x22, 0x4A,
     // Row 3 (codes 0x30-0x3F)
     0x6D, 0x11, 0x05, 0x0B, 0x0A, 0x1C, 0x23, 0x4C,
@@ -57,7 +55,7 @@ static const uint8_t unimap_cs2[128] = {
     0x70, 0x37, 0x38, 0x0F, 0x33, 0x13, 0x2D, 0x52,
     // Row 5 (codes 0x50-0x5F)
     0x71, 0x75, 0x34, 0x50, 0x2F, 0x2E, 0x4E, 0x72,
-    0x39, 0x7D, 0x28, 0x30, 0x4D, 0x31, 0x4B, 0x73,
+    0x39, 0x7D, 0x28, 0x30, 0x65, 0x31, 0x4B, 0x73,
     // Row 6 (codes 0x60-0x6F)
     0x54, 0x64, 0x58, 0x67, 0x76, 0x01, 0x2A, 0x77,
     0x32, 0x59, 0x74, 0x5C, 0x5F, 0x66, 0x02, 0x03,
@@ -273,18 +271,34 @@ static bool process_cs3(uint8_t code, uint8_t *out_unimap, bool *out_pressed) {
 // CONVERTER INTERFACE IMPLEMENTATION
 // ============================================================================
 
+// Configurable BAT timeout (override in config.h for very slow AT boards)
+#ifndef CFW_IBMPC_BAT_TIMEOUT_MS
+#define CFW_IBMPC_BAT_TIMEOUT_MS 2000
+#endif
+
 static int16_t wire_recv(cfw_wire_t *wire, uint32_t timeout_us) {
     return wire->clock_data.recv_byte(&wire->clock_data, timeout_us);
 }
 
+static int16_t wire_recv_reply(cfw_wire_t *wire, uint32_t timeout_us) {
+    if (wire->clock_data.recv_reply) {
+        return wire->clock_data.recv_reply(&wire->clock_data, timeout_us);
+    }
+    return wire->clock_data.recv_byte(&wire->clock_data, timeout_us);
+}
+
+// Send a PS/2 command byte (wire send_byte inhibits the keyboard >=100us and
+// returns CFW_OK on wire ACK), then read the keyboard's protocol reply byte
+// (typically 0xFA ACK or 0xFE Resend).
 static int16_t wire_send(cfw_wire_t *wire, uint8_t byte) {
-    return wire->clock_data.send_byte(&wire->clock_data, byte);
+    int16_t rc = wire->clock_data.send_byte(&wire->clock_data, byte);
+    if (rc != CFW_OK) return rc;
+    return wire_recv_reply(wire, 25000);
 }
 
 static int16_t wire_recv_wait(cfw_wire_t *wire, uint16_t timeout_ms) {
-    // Poll for data with millisecond granularity
     for (uint16_t i = 0; i < timeout_ms; i++) {
-        int16_t code = wire_recv(wire, 1000);  // 1ms timeout per attempt
+        int16_t code = wire_recv(wire, 1000);
         if (code >= 0) return code;
     }
     return CFW_ERR_TIMEOUT;
@@ -294,37 +308,39 @@ static int16_t wire_recv_wait(cfw_wire_t *wire, uint16_t timeout_ms) {
 static bool ibmpc_identify(cfw_wire_t *wire, cfw_keyboard_info_t *info) {
     memset(&state, 0, sizeof(state));
     state.info = info;
+    info->bat_status = 0;
 
-    // Drain any pending data
-    while (wire_recv(wire, 1000) >= 0) {}
+    // Drain any stale bytes
+    while (wire_recv(wire, 0) >= 0) {}
 
-    // Send reset (0xFF) with generous timeout for elderly keyboards
+    // Send reset (0xFF) — inhibits keyboard during command, reads 0xFA reply
     int16_t ack = wire_send(wire, 0xFF);
     if (ack != 0xFA) {
-        // No ACK on reset — could be XT or very old clone
-        // Wait for BAT anyway
+        // No ACK on reset — could be XT or clone; still check for BAT
     }
 
-    // Wait for BAT (0xAA) — AT 84-key can take up to 9.9s per TechRef.
-    // Use 11s to be safe with old/slow hardware.
-    int16_t bat = wire_recv_wait(wire, 11000);
+    // Wait for BAT self-test result (0xAA = pass, 0xFC = fail)
+    int16_t bat = wire_recv_wait(wire, CFW_IBMPC_BAT_TIMEOUT_MS);
+    if (bat >= 0) {
+        info->bat_status = (uint8_t)bat;
+    }
 
-    // Wait for optional BF BF (terminal BAT)
-    int16_t bf1 = wire_recv_wait(wire, 500);
-    if (bf1 >= 0) {
-        wire_recv_wait(wire, 500);  // second BF
+    // Optional terminal BAT extension (BF BF) — short bounded probe
+    int16_t bf1 = wire_recv_wait(wire, 50);
+    if (bf1 == 0xBF) {
+        (void)wire_recv_wait(wire, 50);
     }
 
     // Read keyboard ID (0xF2)
     uint16_t kb_id = 0;
     ack = wire_send(wire, 0xF2);
     if (ack == 0xFA) {
-        int16_t id_hi = wire_recv_wait(wire, 500);
+        int16_t id_hi = wire_recv_wait(wire, 200);
         if (id_hi < 0) {
             kb_id = 0x0000;  // AT 84-key: no ID response
         } else {
             kb_id = ((uint16_t)(id_hi & 0xFF)) << 8;
-            int16_t id_lo = wire_recv_wait(wire, 500);
+            int16_t id_lo = wire_recv_wait(wire, 200);
             if (id_lo >= 0) kb_id |= (id_lo & 0xFF);
         }
     } else if (ack < 0) {
@@ -408,29 +424,37 @@ static bool ibmpc_init(cfw_wire_t *wire, cfw_keyboard_info_t *info) {
 }
 
 // --- Next Event ---
+// Loops over multi-byte prefix sequences (0xF0, 0xE0, 0xE1) so a complete
+// key make/break resolves in a single cfw_matrix_scan() call.
 static bool ibmpc_next_event(cfw_wire_t *wire, cfw_keyboard_info_t *info,
                               uint8_t *row, uint8_t *col, bool *pressed) {
-    int16_t code = wire_recv(wire, 0);  // non-blocking
-    if (code < 0) return false;
+    // Up to 8 bytes per sequence (e.g. Pause = E1 14 77 E1 F0 14 F0 77)
+    for (uint8_t step = 0; step < 8; step++) {
+        // Non-blocking on initial poll; brief wait only if already mid-sequence
+        bool mid_seq = (info->scan_set == 2 && state.cs2_state != CS2_INIT) ||
+                       (info->scan_set == 3 && state.cs3_state != CS3_READY);
+        int16_t code = wire_recv(wire, (step == 0 && !mid_seq) ? 0 : 2000);
+        if (code < 0) return false;
 
-    // Error/overrun
-    if (code == 0xFF || code == 0x00) return false;
+        // Error/overrun
+        if (code == 0xFF || code == 0x00) continue;
 
-    uint8_t unimap_pos = U_NO;
-    bool is_pressed = false;
+        uint8_t unimap_pos = U_NO;
+        bool is_pressed = false;
+        bool got_event = false;
 
-    bool got_event = false;
-    if (info->scan_set == 2) {
-        got_event = process_cs2((uint8_t)code, &unimap_pos, &is_pressed);
-    } else if (info->scan_set == 3) {
-        got_event = process_cs3((uint8_t)code, &unimap_pos, &is_pressed);
-    }
+        if (info->scan_set == 2) {
+            got_event = process_cs2((uint8_t)code, &unimap_pos, &is_pressed);
+        } else if (info->scan_set == 3) {
+            got_event = process_cs3((uint8_t)code, &unimap_pos, &is_pressed);
+        }
 
-    if (got_event && unimap_pos != U_NO) {
-        *row = (unimap_pos >> 4) & 0x07;
-        *col = unimap_pos & 0x0F;
-        *pressed = is_pressed;
-        return true;
+        if (got_event && unimap_pos != U_NO) {
+            *row = (unimap_pos >> 4) & 0x07;
+            *col = unimap_pos & 0x0F;
+            *pressed = is_pressed;
+            return true;
+        }
     }
 
     return false;

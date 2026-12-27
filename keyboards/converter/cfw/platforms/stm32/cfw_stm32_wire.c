@@ -1,34 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// CFW — STM32 Wire Driver (ChibiOS PAL callback)
+// CFW — STM32 Wire Driver (ChibiOS PAL callback + native open-drain)
 //
-// ChibiOS version of the ISR-based PS/2 driver. Functionally identical
-// to the AVR version but uses ChibiOS APIs:
-//   - palEnableLineEvent() for edge-triggered interrupt (any GPIO pin)
-//   - palSetLineCallback() for the ISR handler
-//   - PAL_MODE_OUTPUT_OPENDRAIN for native open-drain (no hacks)
-//   - chSysLockFromISR()/chSysUnlockFromISR() for ring buffer atomicity
-//
-// The ISR is the same bit-by-bit state machine as AVR. The send_byte
-// function is also the same: inhibit, bit-bang, release. The only
-// differences are the GPIO and interrupt APIs.
-//
-// WHY NOT USE CHIBIOS THREADS?
-// We could run the protocol in a dedicated ChibiOS thread, sleeping
-// on a semaphore that the PAL callback signals. This would be
-// architecturally cleaner than polling the ring buffer. But:
-//   1. It adds thread stack overhead (~256-512 bytes)
-//   2. Thread context switching adds latency (~2-5µs)
-//   3. The polling approach is proven and simple
-//   4. QMK's main loop already runs at ~1kHz, so polling delay is <1ms
-// For a future "advanced" mode, a thread-based approach could be added
-// alongside the polling approach, selected at compile time.
+// PAL falling-edge callback fills a 32-byte ring buffer.
+// Sending inhibits the bus (>=100us clock low), clocks out byte+parity+stop
+// with generous 250us half-cycle timeouts, resets partial ISR state, re-enables
+// EXTI, and returns CFW_OK (honoring cfw_wire.h).
 
 #include "cfw_stm32.h"
 #include "wait.h"
 #include "ps2_isr_common.h"
 #include <string.h>
 
-// ---- Global context for PAL callback ----
 cfw_stm32_ctx_t *cfw_stm32_active_ctx = NULL;
 
 // ---- Ring buffer helpers ----
@@ -53,28 +35,13 @@ static inline bool ring_has_data(cfw_stm32_ctx_t *ctx) {
 }
 
 // ---- PAL Callback (ISR context) ----
-//
-// ChibiOS PAL event system:
-//   palEnableLineEvent(pin, PAL_EVENT_MODE_FALLING_EDGE)
-//   palSetLineCallback(pin, callback, arg)
-//
-// The callback fires in ISR context whenever the configured edge
-// occurs on the pin. Unlike AVR where you need specific INT pins,
-// STM32's EXTI system works on ANY GPIO pin. The only limitation:
-// two pins with the same number on different ports (e.g., PA1 and
-// PB1) share the same EXTI line and can't both have callbacks.
-// For a converter with one clock pin, this is never a problem.
-//
-// The callback receives a void* argument, which we use to pass
-// the context pointer. This avoids the global-pointer pattern
-// (though we keep it for compatibility).
 
 static void cfw_stm32_clock_callback(void *arg) {
     cfw_stm32_ctx_t *ctx = (cfw_stm32_ctx_t *)arg;
     if (!ctx) ctx = cfw_stm32_active_ctx;
     if (!ctx) return;
 
-    uint8_t bit = palReadLine(ctx->data_pin) == PAL_HIGH ? 1 : 0;
+    uint8_t bit = (palReadLine(ctx->data_pin) == PAL_HIGH) ? 1 : 0;
     int16_t result = cfw_ps2_isr_step(&ctx->isr, bit);
     if (result >= 0) {
         chSysLockFromISR();
@@ -84,16 +51,15 @@ static void cfw_stm32_clock_callback(void *arg) {
 }
 
 // ---- Open-drain helpers ----
-// STM32 has native open-drain so these are clean.
 
 static inline void oc_lo(cfw_pin_t pin) {
-    palSetLineMode(pin, PAL_MODE_OUTPUT_OPENDRAIN);
     palWriteLine(pin, PAL_LOW);
+    palSetLineMode(pin, PAL_MODE_OUTPUT_OPENDRAIN);
 }
 
 static inline void oc_hi(cfw_pin_t pin) {
-    palSetLineMode(pin, PAL_MODE_OUTPUT_OPENDRAIN);
     palWriteLine(pin, PAL_HIGH);
+    palSetLineMode(pin, PAL_MODE_OUTPUT_OPENDRAIN);
 }
 
 static inline void stm32_idle(cfw_stm32_ctx_t *ctx) {
@@ -136,10 +102,11 @@ static bool wait_data_hi(cfw_stm32_ctx_t *ctx, uint16_t timeout_us) {
 }
 
 // ---- Interrupt enable/disable ----
+// Always register callback BEFORE enabling EXTI event.
 
 static void int_on(cfw_stm32_ctx_t *ctx) {
-    palEnableLineEvent(ctx->clock_pin, PAL_EVENT_MODE_FALLING_EDGE);
     palSetLineCallback(ctx->clock_pin, cfw_stm32_clock_callback, ctx);
+    palEnableLineEvent(ctx->clock_pin, PAL_EVENT_MODE_FALLING_EDGE);
 }
 
 static void int_off(cfw_stm32_ctx_t *ctx) {
@@ -147,78 +114,82 @@ static void int_off(cfw_stm32_ctx_t *ctx) {
 }
 
 // ---- Wire interface: recv_byte ----
+// Non-blocking when timeout_us == 0 (never burns wait_ms(1) on idle scan).
 
 static int16_t stm32_recv_byte(void *self, uint32_t timeout_us) {
     cfw_stm32_ctx_t *ctx = (cfw_stm32_ctx_t *)((cfw_wire_clock_data_t *)self)->platform_ctx;
-    uint16_t timeout_ms = (timeout_us + 999) / 1000;
-    if (timeout_ms == 0) timeout_ms = 1;
 
-    while (timeout_ms--) {
+    uint32_t start = cfw_stm32_platform.micros();
+    for (;;) {
         chSysLock();
         bool has_data = ring_has_data(ctx);
-        uint8_t data = has_data ? ring_pop(ctx) : 0;
+        uint8_t data  = has_data ? ring_pop(ctx) : 0;
         chSysUnlock();
 
         if (has_data) return (int16_t)data;
-        wait_ms(1);
+        if (timeout_us == 0 || (cfw_stm32_platform.micros() - start) >= timeout_us) {
+            return CFW_ERR_TIMEOUT;
+        }
+        wait_us(50);
     }
-
-    return CFW_ERR_TIMEOUT;
 }
 
 // ---- Wire interface: send_byte ----
-// Same protocol as AVR: inhibit, bit-bang, re-enable callback.
+// Inhibits keyboard (>=100us clock low), clocks out byte+parity+stop, checks
+// hardware ACK bit, resets ISR state, re-enables EXTI, returns CFW_OK.
 
 static int16_t stm32_send_byte(void *self, uint8_t data) {
     cfw_stm32_ctx_t *ctx = (cfw_stm32_ctx_t *)((cfw_wire_clock_data_t *)self)->platform_ctx;
     bool parity = true;
 
     int_off(ctx);
+    cfw_ps2_isr_reset(&ctx->isr);
 
-    // Inhibit
+    // Inhibit: pull clock low >= 100us
     oc_lo(ctx->clock_pin);
-    wait_us(100);
+    wait_us(120);
 
-    // Request-to-send
+    // Request-to-send: pull data low (start bit), release clock
     oc_lo(ctx->data_pin);
+    wait_us(10);
     oc_hi(ctx->clock_pin);
-    if (!wait_clock_lo(ctx, 10000)) goto error;
+    if (!wait_clock_lo(ctx, 15000)) goto error;
 
-    // Data bits
+    // 8 data bits (LSB first) — 250us timeout accommodates slow vintage crystals
     for (uint8_t i = 0; i < 8; i++) {
-        if (data & (1 << i)) {
+        if (data & (1u << i)) {
             parity = !parity;
             oc_hi(ctx->data_pin);
         } else {
             oc_lo(ctx->data_pin);
         }
-        if (!wait_clock_hi(ctx, 50)) goto error;
-        if (!wait_clock_lo(ctx, 50)) goto error;
+        if (!wait_clock_hi(ctx, 250)) goto error;
+        if (!wait_clock_lo(ctx, 250)) goto error;
     }
 
-    // Parity
-    wait_us(15);
+    // Odd parity bit
     if (parity) oc_hi(ctx->data_pin);
     else oc_lo(ctx->data_pin);
-    if (!wait_clock_hi(ctx, 50)) goto error;
-    if (!wait_clock_lo(ctx, 50)) goto error;
+    if (!wait_clock_hi(ctx, 250)) goto error;
+    if (!wait_clock_lo(ctx, 250)) goto error;
 
-    // Stop
-    wait_us(15);
+    // Stop bit: release data
     oc_hi(ctx->data_pin);
 
-    // ACK
-    if (!wait_data_lo(ctx, 50)) goto error;
-    if (!wait_clock_lo(ctx, 50)) goto error;
-    if (!wait_clock_hi(ctx, 50)) goto error;
-    if (!wait_data_hi(ctx, 50)) goto error;
+    // Hardware ACK from keyboard
+    if (!wait_data_lo(ctx, 250)) goto error;
+    if (!wait_clock_lo(ctx, 250)) goto error;
+    if (!wait_clock_hi(ctx, 250)) goto error;
+    if (!wait_data_hi(ctx, 250)) goto error;
 
     stm32_idle(ctx);
+    cfw_ps2_isr_reset(&ctx->isr);
     int_on(ctx);
-    return stm32_recv_byte(self, 25000);
+    return CFW_OK;
 
 error:
     stm32_idle(ctx);
+    cfw_ps2_isr_reset(&ctx->isr);
     int_on(ctx);
     return CFW_ERR_TIMEOUT;
 }
@@ -228,12 +199,14 @@ error:
 static void stm32_inhibit(void *self) {
     cfw_stm32_ctx_t *ctx = (cfw_stm32_ctx_t *)((cfw_wire_clock_data_t *)self)->platform_ctx;
     int_off(ctx);
+    cfw_ps2_isr_reset(&ctx->isr);
     oc_lo(ctx->clock_pin);
 }
 
 static void stm32_release(void *self) {
     cfw_stm32_ctx_t *ctx = (cfw_stm32_ctx_t *)((cfw_wire_clock_data_t *)self)->platform_ctx;
     stm32_idle(ctx);
+    cfw_ps2_isr_reset(&ctx->isr);
     int_on(ctx);
 }
 
@@ -241,60 +214,59 @@ static void stm32_release(void *self) {
 
 static int8_t stm32_recv_bit(void *self, uint32_t timeout_us) {
     cfw_stm32_ctx_t *ctx = (cfw_stm32_ctx_t *)((cfw_wire_clock_data_t *)self)->platform_ctx;
-    if (!wait_clock_lo(ctx, (uint16_t)(timeout_us > 65535 ? 65535 : timeout_us)))
-        return CFW_ERR_TIMEOUT;
-    uint8_t bit = palReadLine(ctx->data_pin) == PAL_HIGH ? 1 : 0;
-    if (!wait_clock_hi(ctx, 50)) return CFW_ERR_TIMEOUT;
-    return bit;
+    uint16_t t = (timeout_us > 65535UL) ? 65535U : (uint16_t)timeout_us;
+    if (!wait_clock_lo(ctx, t)) return CFW_ERR_TIMEOUT;
+    uint8_t bit = (palReadLine(ctx->data_pin) == PAL_HIGH) ? 1 : 0;
+    if (!wait_clock_hi(ctx, 250)) return CFW_ERR_TIMEOUT;
+    return (int8_t)bit;
 }
 
 static void stm32_send_bit(void *self, uint8_t bit) {
     cfw_stm32_ctx_t *ctx = (cfw_stm32_ctx_t *)((cfw_wire_clock_data_t *)self)->platform_ctx;
     if (bit) oc_hi(ctx->data_pin);
     else oc_lo(ctx->data_pin);
-    wait_clock_lo(ctx, 15000);
-    wait_clock_hi(ctx, 15000);
+    if (!wait_clock_lo(ctx, 15000)) return;
+    (void)wait_clock_hi(ctx, 15000);
 }
 
 static uint8_t stm32_clock_state(void *self) {
     cfw_stm32_ctx_t *ctx = (cfw_stm32_ctx_t *)((cfw_wire_clock_data_t *)self)->platform_ctx;
-    return palReadLine(ctx->clock_pin) == PAL_HIGH ? 1 : 0;
+    return (palReadLine(ctx->clock_pin) == PAL_HIGH) ? 1 : 0;
 }
 
 static uint8_t stm32_data_state(void *self) {
     cfw_stm32_ctx_t *ctx = (cfw_stm32_ctx_t *)((cfw_wire_clock_data_t *)self)->platform_ctx;
-    return palReadLine(ctx->data_pin) == PAL_HIGH ? 1 : 0;
+    return (palReadLine(ctx->data_pin) == PAL_HIGH) ? 1 : 0;
 }
 
 // ---- Initialization ----
 
 void cfw_stm32_init(cfw_stm32_ctx_t *ctx, cfw_pin_t data_pin, cfw_pin_t clock_pin) {
     memset(ctx, 0, sizeof(*ctx));
-    ctx->data_pin = data_pin;
+    ctx->data_pin  = data_pin;
     ctx->clock_pin = clock_pin;
     cfw_stm32_active_ctx = ctx;
 
-    // Configure pins as open-drain, released
     stm32_idle(ctx);
-
-    // Enable falling edge interrupt on clock pin
     int_on(ctx);
 }
 
 void cfw_stm32_wire_init(cfw_wire_t *wire, cfw_stm32_ctx_t *ctx) {
+    memset(wire, 0, sizeof(*wire));
     wire->type = CFW_WIRE_CLOCK_DATA;
-    wire->clock_data.clock_pin = ctx->clock_pin;
-    wire->clock_data.data_pin = ctx->data_pin;
-    wire->clock_data.hw = &cfw_stm32_platform;
+    wire->clock_data.clock_pin    = ctx->clock_pin;
+    wire->clock_data.data_pin     = ctx->data_pin;
+    wire->clock_data.hw           = &cfw_stm32_platform;
     wire->clock_data.platform_ctx = ctx;
 
-    wire->clock_data.recv_byte = stm32_recv_byte;
-    wire->clock_data.send_byte = stm32_send_byte;
-    wire->clock_data.inhibit = stm32_inhibit;
-    wire->clock_data.release = stm32_release;
+    wire->clock_data.recv_byte   = stm32_recv_byte;
+    wire->clock_data.recv_reply  = NULL;
+    wire->clock_data.send_byte   = stm32_send_byte;
+    wire->clock_data.inhibit     = stm32_inhibit;
+    wire->clock_data.release     = stm32_release;
 
-    wire->clock_data.recv_bit = stm32_recv_bit;
-    wire->clock_data.send_bit = stm32_send_bit;
+    wire->clock_data.recv_bit    = stm32_recv_bit;
+    wire->clock_data.send_bit    = stm32_send_bit;
     wire->clock_data.clock_state = stm32_clock_state;
-    wire->clock_data.data_state = stm32_data_state;
+    wire->clock_data.data_state  = stm32_data_state;
 }

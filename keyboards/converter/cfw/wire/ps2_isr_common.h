@@ -27,6 +27,14 @@ typedef struct {
     volatile uint8_t parity;
 } cfw_ps2_isr_t;
 
+// Reset frame assembler state (call when inhibiting/releasing the bus so a
+// partial RX frame cannot corrupt a subsequent command reply).
+static inline void cfw_ps2_isr_reset(cfw_ps2_isr_t *isr) {
+    isr->state  = 0;
+    isr->data   = 0;
+    isr->parity = 0;
+}
+
 // Process one clock edge. Returns the completed byte (0-255) or -1 if
 // the frame is incomplete/invalid. The caller is responsible for pushing
 // valid bytes into their platform-specific ring buffer.

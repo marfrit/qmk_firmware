@@ -138,8 +138,8 @@ static uint8_t adb_talk_buf(cfw_wire_t *wire, uint8_t addr, uint8_t reg,
         return 0;  // No data — not an error, device has nothing to say
     }
 
-    // Start bit (1): low then high
-    if (!wait_data_hi(wire, 40)) {
+    // Start bit (1): low then high (35us +-30% = up to 45.5us; allow 65us)
+    if (!wait_data_hi(wire, 65)) {
         return 0;
     }
     if (!wait_data_lo(wire, 100)) {
@@ -201,13 +201,55 @@ static void adb_flush(cfw_wire_t *wire, uint8_t addr) {
 // CONVERTER INTERFACE
 // ============================================================================
 
+#ifndef CFW_ADB_BOOT_DELAY_US
+#define CFW_ADB_BOOT_DELAY_US 500000
+#endif
+
+// Canonical Apple ADB 7-bit scancode (0x00..0x7F) -> 8x16 UNIMAP (0x00..0x7F)
+// Ensures every ADB key (including high scancodes >= 0x40 and Power 0x7F)
+// fits inside MATRIX_ROWS=8 x MATRIX_COLS=16 without truncation.
+static const uint8_t adb_to_unimap[128] = {
+    // 0x00 - 0x07: A, S, D, F, H, G, Z, X
+    CFW_U_A,    CFW_U_S,    CFW_U_D,    CFW_U_F,    CFW_U_H,    CFW_U_G,    CFW_U_Z,    CFW_U_X,
+    // 0x08 - 0x0F: C, V, ISO_NUBS, B, Q, W, E, R
+    CFW_U_C,    CFW_U_V,    CFW_U_NUBS, CFW_U_B,    CFW_U_Q,    CFW_U_W,    CFW_U_E,    CFW_U_R,
+    // 0x10 - 0x17: Y, T, 1, 2, 3, 4, 6, 5
+    CFW_U_Y,    CFW_U_T,    CFW_U_1,    CFW_U_2,    CFW_U_3,    CFW_U_4,    CFW_U_6,    CFW_U_5,
+    // 0x18 - 0x1F: =, 9, 7, -, 8, 0, ], O
+    CFW_U_EQL,  CFW_U_9,    CFW_U_7,    CFW_U_MINS, CFW_U_8,    CFW_U_0,    CFW_U_RBRC, CFW_U_O,
+    // 0x20 - 0x27: U, [, I, P, Enter, L, J, '
+    CFW_U_U,    CFW_U_LBRC, CFW_U_I,    CFW_U_P,    CFW_U_ENT,  CFW_U_L,    CFW_U_J,    CFW_U_QUOT,
+    // 0x28 - 0x2F: K, ;, \, ,, /, N, M, .
+    CFW_U_K,    CFW_U_SCLN, CFW_U_BSLS, CFW_U_COMM, CFW_U_SLSH, CFW_U_N,    CFW_U_M,    CFW_U_DOT,
+    // 0x30 - 0x37: Tab, Space, `, Bspc, KP_Enter, Esc, LCtrl, LGui
+    CFW_U_TAB,  CFW_U_SPC,  CFW_U_GRV,  CFW_U_BSPC, CFW_U_PENT, CFW_U_ESC,  CFW_U_LCTL, CFW_U_LGUI,
+    // 0x38 - 0x3F: LShift, Caps, LAlt, Left, Right, Down, Up, unused
+    CFW_U_LSFT, CFW_U_CAPS, CFW_U_LALT, CFW_U_LEFT, CFW_U_RGHT, CFW_U_DOWN, CFW_U_UP,   CFW_UNIMAP_NO,
+    // 0x40 - 0x47: unused, KP_., unused, KP_*, unused, KP_+, unused, NumLock/Clear
+    CFW_UNIMAP_NO, CFW_U_PDOT, CFW_UNIMAP_NO, CFW_U_PAST, CFW_UNIMAP_NO, CFW_U_PPLS, CFW_UNIMAP_NO, CFW_U_NLCK,
+    // 0x48 - 0x4F: VolUp, VolDn, Mute, KP_/, KP_Enter, unused, KP_-, unused
+    CFW_U_VOLU, CFW_U_VOLD, CFW_U_MUTE, CFW_U_PSLS, CFW_U_PENT, CFW_UNIMAP_NO, CFW_U_PMNS, CFW_UNIMAP_NO,
+    // 0x50 - 0x57: unused, KP_=, KP_0..KP_5
+    CFW_UNIMAP_NO, CFW_U_PEQL, CFW_U_P0, CFW_U_P1,  CFW_U_P2,   CFW_U_P3,   CFW_U_P4,   CFW_U_P5,
+    // 0x58 - 0x5F: KP_6, KP_7, unused, KP_8, KP_9, Yen, Ro, KP_,
+    CFW_U_P6,   CFW_U_P7,   CFW_UNIMAP_NO, CFW_U_P8, CFW_U_P9,  CFW_U_JYEN, CFW_U_RO,   CFW_U_PCMM,
+    // 0x60 - 0x67: F5, F6, F7, F3, F8, F9, Mhen, F11
+    CFW_U_F5,   CFW_U_F6,   CFW_U_F7,   CFW_U_F3,   CFW_U_F8,   CFW_U_F9,   CFW_U_MHEN, CFW_U_F11,
+    // 0x68 - 0x6F: Kana, F13/PScr, unused, F14/ScrL, unused, F10, App, F12
+    CFW_U_KANA, CFW_U_PSCR, CFW_UNIMAP_NO, CFW_U_SCRL, CFW_UNIMAP_NO, CFW_U_F10, CFW_U_APP, CFW_U_F12,
+    // 0x70 - 0x77: unused, F15/Pause, Ins/Help, Home, PgUp, Del, F4, End
+    CFW_UNIMAP_NO, CFW_U_PAUS, CFW_U_INS, CFW_U_HOME, CFW_U_PGUP, CFW_U_DEL, CFW_U_F4,  CFW_U_END,
+    // 0x78 - 0x7F: F2, PgDn, F1, RShift, RAlt, RCtrl, RGui, Power (F24)
+    CFW_U_F2,   CFW_U_PGDN, CFW_U_F1,   CFW_U_RSFT, CFW_U_RALT, CFW_U_RCTL, CFW_U_RGUI, CFW_U_F24,
+};
+
 static bool adb_identify(cfw_wire_t *wire, cfw_keyboard_info_t *info) {
     memset(&state, 0, sizeof(state));
     state.info = info;
     state.has_pending = false;
 
     // Let keyboard settle after power-on
-    cd(wire)->hw->delay_us(2000000);  // 2 seconds
+    cd(wire)->hw->delay_us(CFW_ADB_BOOT_DELAY_US);
 
     // Flush any pending data
     adb_flush(wire, ADB_ADDR_KEYBOARD);
@@ -215,8 +257,8 @@ static bool adb_identify(cfw_wire_t *wire, cfw_keyboard_info_t *info) {
     // Read register 3 to get handler ID
     uint16_t reg3 = adb_talk(wire, ADB_ADDR_KEYBOARD, ADB_REG_3);
     if (reg3 == 0) {
-        // No response — try once more after a reset-like delay
-        cd(wire)->hw->delay_us(500000);
+        // No response — try once more after a short delay
+        cd(wire)->hw->delay_us(200000);
         reg3 = adb_talk(wire, ADB_ADDR_KEYBOARD, ADB_REG_3);
         if (reg3 == 0) {
             info->type = CFW_KB_UNKNOWN;
@@ -243,15 +285,16 @@ static bool adb_identify(cfw_wire_t *wire, cfw_keyboard_info_t *info) {
             info->type = CFW_KB_ADB_EXTENDED;
             info->description = "Apple Extended Keyboard (M0115/M3501)";
             state.is_iso = false;
-            // Try switching to handler 0x03 for right modifier support
-            // Listen reg 3: upper byte = address | flags, lower byte = handler
+            // Try switching to handler 0x03 for right modifier support.
+            // ADB Reg 3 upper byte: bit14=exceptional(1), bit13=SRQ(1), bits 11..8 = address (0x02)
             adb_listen(wire, ADB_ADDR_KEYBOARD, ADB_REG_3,
-                       (ADB_ADDR_KEYBOARD << 4) | 0x60,  // address + SRQ enable + exceptional
+                       0x60 | (ADB_ADDR_KEYBOARD & 0x0F),
                        ADB_HANDLER_AEK_RMOD);
-            // Verify it took
+            // Verify it took and refresh info->id
             reg3 = adb_talk(wire, ADB_ADDR_KEYBOARD, ADB_REG_3);
             if ((reg3 & 0xFF) == ADB_HANDLER_AEK_RMOD) {
                 state.handler_id = ADB_HANDLER_AEK_RMOD;
+                info->id = reg3;
                 info->description = "Apple Extended Keyboard II (right modifiers enabled)";
             }
             break;
@@ -293,6 +336,7 @@ static bool adb_identify(cfw_wire_t *wire, cfw_keyboard_info_t *info) {
 }
 
 static bool adb_init(cfw_wire_t *wire, cfw_keyboard_info_t *info) {
+    (void)info;
     // Flush any stale key data
     adb_flush(wire, ADB_ADDR_KEYBOARD);
     // Read and discard any pending keystrokes
@@ -300,33 +344,31 @@ static bool adb_init(cfw_wire_t *wire, cfw_keyboard_info_t *info) {
     return true;
 }
 
-// Process a single ADB keycode into matrix coordinates.
-// ADB scancode is 7 bits: row = bits 6-3, col = bits 2-0
-// Bit 7 = release flag.
+// Translate a single ADB keycode into canonical 8x16 UNIMAP coordinates.
 static bool process_adb_key(uint8_t key, uint8_t *row, uint8_t *col, bool *pressed) {
-    // Power key: scancode 0x7F
-    // Release: 0xFF (which is 0x7F | 0x80)
-    // Both map naturally: row=15, col=7
+    uint8_t sc = key & 0x7F;
 
-    // ISO scancode swap:
-    // ANSI key *a (0x32) and ISO key *b (0x0A) are swapped on ISO boards
+    // ISO scancode swap: ANSI grave (0x32) and ISO NUBS (0x0A) are swapped
     if (state.is_iso) {
-        uint8_t sc = key & 0x7F;
         if (sc == 0x32) {
-            key = (key & 0x80) | 0x0A;
+            sc = 0x0A;
         } else if (sc == 0x0A) {
-            key = (key & 0x80) | 0x32;
+            sc = 0x32;
         }
     }
 
-    *col = key & 0x07;
-    *row = (key >> 3) & 0x0F;
+    uint8_t unimap = adb_to_unimap[sc];
+    if (unimap == CFW_UNIMAP_NO) return false;
+
+    *row = cfw_unimap_row(unimap);
+    *col = cfw_unimap_col(unimap);
     *pressed = !(key & 0x80);
     return true;
 }
 
 static bool adb_next_event(cfw_wire_t *wire, cfw_keyboard_info_t *info,
                             uint8_t *row, uint8_t *col, bool *pressed) {
+    (void)info;
     // Drain pending second key from previous poll first
     if (state.has_pending) {
         state.has_pending = false;
@@ -344,16 +386,10 @@ static bool adb_next_event(cfw_wire_t *wire, cfw_keyboard_info_t *info,
 
     // Power key: 0x7F7F = press, 0xFFFF = release
     if (codes == 0x7F7F) {
-        *col = ADB_KEY_POWER & 0x07;
-        *row = (ADB_KEY_POWER >> 3) & 0x0F;
-        *pressed = true;
-        return true;
+        return process_adb_key(ADB_KEY_POWER, row, col, pressed);
     }
     if (codes == 0xFFFF) {
-        *col = ADB_KEY_POWER & 0x07;
-        *row = (ADB_KEY_POWER >> 3) & 0x0F;
-        *pressed = false;
-        return true;
+        return process_adb_key(ADB_KEY_POWER | 0x80, row, col, pressed);
     }
 
     // Error condition: key0 is 0xFF
@@ -370,10 +406,12 @@ static bool adb_next_event(cfw_wire_t *wire, cfw_keyboard_info_t *info,
 
 static void adb_set_leds(cfw_wire_t *wire, cfw_keyboard_info_t *info,
                           uint8_t led_mask) {
-    // CFW LED mask: bit0=NUM, bit1=CAPS, bit2=SCROLL
-    // ADB reg 2 lower byte: bit0=NumLock, bit1=CapsLock, bit2=ScrollLock
-    // Same order — pass through directly
-    adb_listen(wire, ADB_ADDR_KEYBOARD, ADB_REG_2, 0, led_mask & 0x07);
+    (void)info;
+    // ADB Reg 2 LED bits 2..0 are ACTIVE-LOW (0 = ON, 1 = OFF):
+    //   bit 0 = Num Lock, bit 1 = Caps Lock, bit 2 = Scroll Lock
+    // Upper bits of Reg 2 are active-low modifier flags (0xFF = idle).
+    uint8_t reg2_lo = (uint8_t)(0xF8u | ((~led_mask) & 0x07u));
+    adb_listen(wire, ADB_ADDR_KEYBOARD, ADB_REG_2, 0xFF, reg2_lo);
 }
 
 // ============================================================================

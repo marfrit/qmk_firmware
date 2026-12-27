@@ -25,12 +25,20 @@ typedef struct {
     const cfw_platform_t *hw;
 
     // --- Byte-level interface (primary) ---
-    // Receive a byte from the keyboard
-    // Returns 0-255 on success, negative on error (CFW_ERR_*)
+    // Receive a byte from the keyboard.
+    // Returns 0-255 on success, negative on error (CFW_ERR_*).
+    // timeout_us == 0 performs a non-blocking poll.
     int16_t (*recv_byte)(void *self, uint32_t timeout_us);
 
-    // Send a byte to the keyboard
-    // Returns CFW_OK on success, negative on error
+    // Optional dedicated reply receiver for hardware drivers that tag command
+    // responses separately from unsolicited keystrokes (e.g. RP2040 PIO canary
+    // bit). When NULL, converters read command replies via recv_byte().
+    int16_t (*recv_reply)(void *self, uint32_t timeout_us);
+
+    // Send a byte to the keyboard (inhibits clock >=100us during host-to-device
+    // RTS, transmits data+parity+stop, checks wire ACK, releases bus).
+    // Returns CFW_OK (0) on wire success, negative on error.
+    // Does NOT consume the protocol-level response byte (e.g. PS/2 0xFA).
     int16_t (*send_byte)(void *self, uint8_t byte);
 
     // --- Bus control ---

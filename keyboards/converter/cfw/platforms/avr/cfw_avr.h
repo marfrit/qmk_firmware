@@ -101,6 +101,7 @@ typedef struct {
 // This limits us to one converter per AVR, which is physically
 // reasonable — a Pro Micro has one PS/2 port.
 extern cfw_avr_ctx_t *cfw_avr_active_ctx;
+extern const cfw_platform_t cfw_avr_platform;
 
 // ---- API ----
 

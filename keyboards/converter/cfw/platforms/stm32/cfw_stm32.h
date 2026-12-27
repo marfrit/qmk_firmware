@@ -150,6 +150,7 @@ typedef struct {
 
 // Global context (PAL callback needs access)
 extern cfw_stm32_ctx_t *cfw_stm32_active_ctx;
+extern const cfw_platform_t cfw_stm32_platform;
 
 // ---- API ----
 void cfw_stm32_init(cfw_stm32_ctx_t *ctx, cfw_pin_t data_pin, cfw_pin_t clock_pin);

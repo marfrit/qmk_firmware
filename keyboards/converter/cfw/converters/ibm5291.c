@@ -155,10 +155,18 @@ static const uint8_t muxstrobe_to_hid[CFW_5291_NUM_KEYS] = {
 
 #define CFW_5291_DEBOUNCE_MASK 0x03  // 2 scans (debounce 1 in Soarer config)
 
+// Translate Soarer-derived HID usage code to canonical 8x16 UNIMAP position
+static inline uint8_t hid_to_unimap(uint8_t hid) {
+    if (hid == 0x00) return CFW_UNIMAP_NO;
+    if (hid >= 0xE0 && hid <= 0xE7) {
+        return (uint8_t)(CFW_U_LCTL + (hid - 0xE0));
+    }
+    if (hid < 0x78) return hid;
+    return CFW_UNIMAP_NO;
+}
+
 static uint8_t debounce_accum[CFW_5291_NUM_KEYS];
 static uint8_t key_state[CFW_5291_NUM_KEYS];  // 0=released, 1=pressed
-static uint8_t pending_events[CFW_5291_NUM_KEYS];  // ring buffer of changed keys
-static uint8_t pending_head, pending_tail, pending_count;
 
 // ============================================================================
 // MUXSTROBE SCANNING
@@ -195,52 +203,54 @@ static uint8_t read_sense(cfw_wire_t *wire, uint8_t sense_idx) {
     return m->sense_active_high ? raw : !raw;
 }
 
-// Scan all 96 keys, updating debounce accumulators and generating events
-static void scan_all_keys(cfw_wire_t *wire) {
+// Scan all 96 keys once, updating debounce accumulators and filling matrix[].
+// Returns true if any key state changed.
+static bool scan_all_keys(cfw_wire_t *wire, matrix_row_t matrix[]) {
     cfw_wire_muxstrobe_t *m = mux(wire);
+    bool changed = false;
 
     for (uint8_t addr = 0; addr < CFW_5291_NUM_KEYS; addr++) {
-        // Skip unassigned keys
-        if (muxstrobe_to_hid[addr] == 0x00) continue;
+        uint8_t unimap = hid_to_unimap(muxstrobe_to_hid[addr]);
+        if (unimap == CFW_UNIMAP_NO) continue;
 
-        // Set decoder address
         set_mux_address(wire, addr);
-
-        // Pulse gate to trigger capsense sampling
         pulse_gate(wire);
 
-        // Wait for capsense chip to settle
         if (m->sense_delay_us > 0) {
             m->hw->delay_us(m->sense_delay_us);
         }
 
-        // Read sense (5291 has single sense pin)
         uint8_t pressed = read_sense(wire, 0);
 
-        // Shift-register debounce
-        debounce_accum[addr] = (debounce_accum[addr] << 1) | pressed;
-
+        debounce_accum[addr] = (uint8_t)((debounce_accum[addr] << 1) | pressed);
         uint8_t masked = debounce_accum[addr] & CFW_5291_DEBOUNCE_MASK;
         uint8_t new_state = key_state[addr];
 
         if (masked == CFW_5291_DEBOUNCE_MASK && !key_state[addr]) {
-            // All recent samples high → key pressed
             new_state = 1;
         } else if (masked == 0x00 && key_state[addr]) {
-            // All recent samples low → key released
             new_state = 0;
         }
 
         if (new_state != key_state[addr]) {
             key_state[addr] = new_state;
-            // Queue event
-            if (pending_count < CFW_5291_NUM_KEYS) {
-                pending_events[pending_tail] = addr;
-                pending_tail = (pending_tail + 1) % CFW_5291_NUM_KEYS;
-                pending_count++;
+            changed = true;
+        }
+
+        if (matrix != NULL) {
+            uint8_t row = cfw_unimap_row(unimap);
+            uint8_t col = cfw_unimap_col(unimap);
+            if (row < MATRIX_ROWS && col < MATRIX_COLS) {
+                if (key_state[addr]) {
+                    matrix[row] |= ((matrix_row_t)1 << col);
+                } else {
+                    matrix[row] &= ~((matrix_row_t)1 << col);
+                }
             }
         }
     }
+
+    return changed;
 }
 
 // ============================================================================
@@ -248,11 +258,11 @@ static void scan_all_keys(cfw_wire_t *wire) {
 // ============================================================================
 
 static bool ibm5291_identify(cfw_wire_t *wire, cfw_keyboard_info_t *info) {
-    // No identification possible — the 5291 has no CPU and no way to
-    // identify itself. If the hardware is wired, it's a 5291.
+    (void)wire;
     info->type = CFW_KB_IBM_5291;
     info->id = 0x5291;
     info->scan_set = 0;     // N/A
+    info->bat_status = 0;
     info->bidirectional = false;
     info->has_ack = false;
     info->needs_slow_init = false;
@@ -262,67 +272,41 @@ static bool ibm5291_identify(cfw_wire_t *wire, cfw_keyboard_info_t *info) {
 }
 
 static bool ibm5291_init(cfw_wire_t *wire, cfw_keyboard_info_t *info) {
+    (void)info;
     cfw_wire_muxstrobe_t *m = mux(wire);
 
-    // Initialize state
     memset(debounce_accum, 0, sizeof(debounce_accum));
     memset(key_state, 0, sizeof(key_state));
-    memset(pending_events, 0, sizeof(pending_events));
-    pending_head = pending_tail = pending_count = 0;
 
-    // Configure mux address pins as outputs
     for (uint8_t i = 0; i < m->mux_pin_count; i++) {
         m->hw->pin_mode(m->mux_pins[i], CFW_PIN_OUTPUT);
         m->hw->pin_write(m->mux_pins[i], 0);
     }
 
-    // Configure gate pin as output, initially inactive
     m->hw->pin_mode(m->gate_pin, CFW_PIN_OUTPUT);
     m->hw->pin_write(m->gate_pin, m->gate_active_low ? 1 : 0);
 
-    // Configure sense pins as inputs with pull-up
     for (uint8_t i = 0; i < m->sense_pin_count; i++) {
         m->hw->pin_mode(m->sense_pins[i], CFW_PIN_INPUT_PULLUP);
     }
 
-    // Do a few throwaway scans to let the debounce accumulators fill
+    // Warm up debounce accumulators without reporting spurious boot events
     for (uint8_t i = 0; i < 4; i++) {
-        scan_all_keys(wire);
+        (void)scan_all_keys(wire, NULL);
     }
-
-    // Discard any events from init scans
-    pending_head = pending_tail = pending_count = 0;
 
     return true;
 }
 
-static bool ibm5291_next_event(cfw_wire_t *wire, cfw_keyboard_info_t *info,
-                                uint8_t *row, uint8_t *col, bool *pressed) {
-    // If no pending events, do a new scan
-    if (pending_count == 0) {
-        scan_all_keys(wire);
-    }
-
-    // Dequeue an event
-    if (pending_count > 0) {
-        uint8_t addr = pending_events[pending_head];
-        pending_head = (pending_head + 1) % CFW_5291_NUM_KEYS;
-        pending_count--;
-
-        *row = addr / CFW_5291_MATRIX_COLS;
-        *col = addr % CFW_5291_MATRIX_COLS;
-        *pressed = key_state[addr];
-        return true;
-    }
-
-    return false;
+static bool ibm5291_scan_matrix(cfw_wire_t *wire, cfw_keyboard_info_t *info,
+                                 matrix_row_t matrix[]) {
+    (void)info;
+    return scan_all_keys(wire, matrix);
 }
 
-// The 5291 has no LEDs — it's a dumb capacitive matrix with no feedback path.
 static void ibm5291_set_leds(cfw_wire_t *wire, cfw_keyboard_info_t *info,
                               uint8_t led_mask) {
     (void)wire; (void)info; (void)led_mask;
-    // No LEDs on the keyboard. LED indicators live on the converter board.
 }
 
 // ============================================================================
@@ -333,8 +317,8 @@ const cfw_converter_t cfw_ibm5291_converter = {
     .name        = "IBM 5291 Bigfoot",
     .identify    = ibm5291_identify,
     .init        = ibm5291_init,
-    .next_event  = ibm5291_next_event,
-    .scan_matrix = NULL,  // event-driven via muxstrobe scanning
+    .next_event  = NULL,
+    .scan_matrix = ibm5291_scan_matrix,  // single-pass polled muxstrobe scan
     .set_leds    = ibm5291_set_leds,
     .feedback    = NULL,
 };

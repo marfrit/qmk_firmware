@@ -1,32 +1,41 @@
 # CFW — Converter Framework for QMK
 
-Multi-platform keyboard converter architecture that supports vintage
-keyboards (AT/PS2, Terminal, ADB, IBM 5291) via a pluggable 3-layer design:
+Multi-platform keyboard converter architecture supporting vintage keyboards
+(AT/PS2, Terminal, ADB, IBM 5291) via a pluggable 3-layer design:
 
-- **Converter layer** — protocol handling and scancode translation (UNIMAP)
-- **Wire layer** — electrical interface abstraction (clock/data, muxstrobe)
-- **Platform layer** — MCU-specific I/O (RP2040 PIO+DMA, STM32 PAL, AVR ISR)
+- **Converter layer** — protocol handling and canonical 8x16 UNIMAP translation (`include/cfw_unimap.h`)
+- **Wire layer** — open-drain electrical abstraction (clock/data with >=100us command inhibit, muxstrobe)
+- **Platform layer** — MCU-specific I/O:
+  - **RP2040**: PIO (200 kHz, 160us inhibit + canary reply tagging) + ChibiOS `RP_DMA` circular ring + Dual-Core (`c1_main` via `RP_CORE1_START`) + hardware SIO FIFO
+  - **STM32**: ChibiOS PAL EXTI callback + native open-drain + Cortex-M DWT 1us clock
+  - **AVR**: External interrupt ISR + 32-byte ring buffer + CTC Timer0 `OCF0A` microsecond clock
 
 ## Supported converters
 
-| Converter | Protocols | Keyboards |
-|-----------|-----------|-----------|
-| IBM PC    | AT, PS/2, Terminal | Model M, Model F, various AT/PS2 keyboards |
-| ADB       | Apple Desktop Bus | Apple Extended Keyboard, AEKII, M0116 |
-| IBM 5291  | Muxstrobe (capsense) | IBM 5291 Displaywriter "Bigfoot" |
+| Converter | Protocols | Keyboards | Build flag |
+|-----------|-----------|-----------|------------|
+| IBM PC | AT, PS/2, Terminal (Set 2 / Set 3) | Model M, Model F, AT/PS2 keyboards | `CFW_CONVERTER=ibmpc` (default) |
+| ADB | Apple Desktop Bus | Apple Standard, AEK, AEKII, ISO | `CFW_CONVERTER=adb` |
+| IBM 5291 | Muxstrobe (capsense) | IBM 5291 Displaywriter "Bigfoot" | `CFW_CONVERTER=ibm5291` |
 
-## Supported platforms
+## Supported platforms & building
 
-| Platform | MCU | Features |
-|----------|-----|----------|
-| RP2040   | Pi Pico / KB2040 | PIO + DMA + dual-core + SIO FIFO |
-| STM32    | Blue/Black Pill, Proton C | ChibiOS PAL callback, true open-drain |
-| AVR      | Pro Micro / ATmega32U4 | ISR-driven, 32-byte ring buffer |
+| Target | MCU | Features |
+|--------|-----|----------|
+| `converter/cfw/rp2040` (default) | RP2040 (Pi Pico / KB2040) | PIO + ChibiOS RP_DMA + Core 1 (`c1_main`) + SIO FIFO |
+| `converter/cfw/stm32` | STM32F411 (Black Pill) | ChibiOS PAL callback, native open-drain, DWT 1us timer |
+| `converter/cfw/avr` | ATmega32U4 (Pro Micro) | INT1 ISR, 32-byte ring buffer, CTC Timer0 `OCF0A` |
 
-## Building
+```bash
+# Build for each supported MCU platform (default converter: IBM PC)
+make converter/cfw/rp2040:default
+make converter/cfw/stm32:default
+make converter/cfw/avr:default
 
+# Select alternative converters (adb, ibm5291)
+make converter/cfw/rp2040:default CFW_CONVERTER=adb
+make converter/cfw/avr:default CFW_CONVERTER=ibm5291
+
+# Host simulation & audit test suite (no hardware required)
+make -C keyboards/converter/cfw/tests test
 ```
-qmk compile -kb converter/cfw -km default
-```
-
-See subdirectories under `platforms/` for MCU-specific `keyboard.json` overrides.

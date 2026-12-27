@@ -28,8 +28,7 @@
 //   Bit 7:     key1 released
 //   Bits 6-0:  key1 scancode (7-bit), 0x7F = no second key
 //
-// MATRIX: 16 rows × 8 cols
-//   Row = scancode bits 6-3, col = scancode bits 2-0
+// MATRIX: Canonical 8x16 UNIMAP (all 128 ADB scancodes mapped via adb_to_unimap)
 
 #pragma once
 
@@ -38,9 +37,9 @@
 // The ADB converter instance
 extern const cfw_converter_t cfw_adb_converter;
 
-// Matrix dimensions
-#define CFW_ADB_MATRIX_ROWS 16
-#define CFW_ADB_MATRIX_COLS 8
+// Canonical UNIMAP matrix dimensions
+#define CFW_ADB_MATRIX_ROWS 8
+#define CFW_ADB_MATRIX_COLS 16
 
 // ADB addresses
 #define ADB_ADDR_KEYBOARD  2

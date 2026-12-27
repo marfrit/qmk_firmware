@@ -22,11 +22,7 @@
 //   DA-15 GND → ground
 //   PCB bolt → chassis ground (essential for capsense reference)
 //
-// MATRIX: 12 rows × 8 cols (96 positions mapped from muxstrobe addresses)
-//   Row = muxstrobe_addr / 8, Col = muxstrobe_addr % 8
-//
-// KEYMAP: Derived from Soarer's bigfoot.sc configuration and cross-referenced
-//   with the physical XT-style layout of the 5291 keyboard.
+// MATRIX: Canonical 8x16 UNIMAP (all 96 muxstrobe addresses mapped via hid_to_unimap)
 
 #pragma once
 
@@ -35,9 +31,9 @@
 // The IBM 5291 converter instance
 extern const cfw_converter_t cfw_ibm5291_converter;
 
-// Matrix dimensions (96 keys = 12×8)
-#define CFW_5291_MATRIX_ROWS 12
-#define CFW_5291_MATRIX_COLS  8
+// Canonical UNIMAP matrix dimensions
+#define CFW_5291_MATRIX_ROWS  8
+#define CFW_5291_MATRIX_COLS 16
 
 // Number of muxstrobe addresses
 #define CFW_5291_NUM_KEYS    96

@@ -1,0 +1,5 @@
+{
+    "keyboard_name": "CFW Converter (RP2040 Dual-Core PIO+DMA)",
+    "processor": "RP2040",
+    "bootloader": "rp2040"
+}

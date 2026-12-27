@@ -1,169 +1,186 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// CFW — Default clock/data wire implementation
-// Generic bit-banged PS/2-style framing using platform pin_read + timing
-// Works on any platform. PIO/timer backends override for better performance.
+// CFW — Default bit-banged clock/data wire driver
+//
+// Fallback implementation for any platform without PIO/DMA/ISR offload.
+// Uses strict open-drain / open-collector signaling (NEVER drives push-pull
+// HIGH on PS/2 lines) and always inhibits the clock line >=100us during
+// host-to-device commands.
 
 #include "cfw_wire.h"
-
-// --- Helpers ---
 
 static inline cfw_wire_clock_data_t *cd(void *self) {
     return (cfw_wire_clock_data_t *)self;
 }
 
-static inline const cfw_platform_t *hw(void *self) {
-    return cd(self)->hw;
+static inline void od_low(cfw_wire_clock_data_t *w, cfw_pin_t pin) {
+    w->hw->pin_mode(pin, CFW_PIN_OPEN_DRAIN);
+    w->hw->pin_write(pin, 0);
 }
 
-// Wait for clock to reach a specific state, with timeout
+static inline void od_release(cfw_wire_clock_data_t *w, cfw_pin_t pin) {
+    w->hw->pin_mode(pin, CFW_PIN_OPEN_DRAIN);
+    w->hw->pin_write(pin, 1);
+    w->hw->pin_mode(pin, CFW_PIN_INPUT_PULLUP);
+}
+
+// Wait for clock pin to reach target state, with microsecond timeout
 static bool wait_clock(void *self, uint8_t state, uint32_t timeout_us) {
     cfw_wire_clock_data_t *w = cd(self);
-
-    // Use hardware edge detection if available
-    if (w->hw->wait_edge && state == 0) {
-        return w->hw->wait_edge(w->clock_pin, CFW_EDGE_FALLING, timeout_us);
-    }
-    if (w->hw->wait_edge && state == 1) {
-        return w->hw->wait_edge(w->clock_pin, CFW_EDGE_RISING, timeout_us);
-    }
-
-    // Fallback: poll
     uint32_t start = w->hw->micros();
     while (w->hw->pin_read(w->clock_pin) != state) {
-        if ((w->hw->micros() - start) >= timeout_us) return false;
+        if (timeout_us == 0 || (w->hw->micros() - start) >= timeout_us) {
+            return false;
+        }
     }
     return true;
 }
 
-// --- Bus control ---
+uint8_t cfw_clock_data_clock_state_default(void *self) {
+    cfw_wire_clock_data_t *w = cd(self);
+    return w->hw->pin_read(w->clock_pin);
+}
+
+uint8_t cfw_clock_data_data_state_default(void *self) {
+    cfw_wire_clock_data_t *w = cd(self);
+    return w->hw->pin_read(w->data_pin);
+}
 
 void cfw_clock_data_inhibit_default(void *self) {
     cfw_wire_clock_data_t *w = cd(self);
-    w->hw->pin_mode(w->clock_pin, CFW_PIN_OUTPUT);
-    w->hw->pin_write(w->clock_pin, 0);  // pull clock low
+    od_low(w, w->clock_pin);
 }
 
 void cfw_clock_data_release_default(void *self) {
     cfw_wire_clock_data_t *w = cd(self);
-    w->hw->pin_mode(w->clock_pin, CFW_PIN_INPUT_PULLUP);
-    w->hw->pin_mode(w->data_pin, CFW_PIN_INPUT_PULLUP);
+    od_release(w, w->clock_pin);
+    od_release(w, w->data_pin);
 }
-
-// --- Bit-level ---
 
 int8_t cfw_clock_data_recv_bit_default(void *self, uint32_t timeout_us) {
     cfw_wire_clock_data_t *w = cd(self);
 
-    // Wait for clock falling edge
+    // Wait for clock falling edge (keyboard clocks data on falling edge)
     if (!wait_clock(self, 0, timeout_us)) return CFW_ERR_TIMEOUT;
 
-    // Sample data on falling edge of clock
     uint8_t bit = w->hw->pin_read(w->data_pin);
 
-    // Wait for clock to go high again
-    if (!wait_clock(self, 1, timeout_us)) return CFW_ERR_TIMEOUT;
+    // Wait for clock rising edge (end of bit)
+    if (!wait_clock(self, 1, timeout_us > 0 ? timeout_us : 2000)) {
+        return CFW_ERR_TIMEOUT;
+    }
 
-    return bit;
+    return (int8_t)bit;
 }
 
 void cfw_clock_data_send_bit_default(void *self, uint8_t bit) {
     cfw_wire_clock_data_t *w = cd(self);
 
-    // Set data line
-    w->hw->pin_mode(w->data_pin, CFW_PIN_OUTPUT);
-    w->hw->pin_write(w->data_pin, bit ? 1 : 0);
+    // Never drive push-pull HIGH: use open-drain low or release high
+    if (bit) {
+        od_release(w, w->data_pin);
+    } else {
+        od_low(w, w->data_pin);
+    }
 
-    // Wait for keyboard to clock it in (falling edge)
-    wait_clock(self, 0, 15000);
-    wait_clock(self, 1, 15000);
+    if (!wait_clock(self, 0, 15000)) return;
+    (void)wait_clock(self, 1, 15000);
 }
 
-// --- Byte-level: PS/2 framing (11 bits: start=0, 8 data LSB, odd parity, stop=1) ---
-
 int16_t cfw_clock_data_recv_byte_default(void *self, uint32_t timeout_us) {
-    int8_t bit;
-    uint8_t data = 0;
-    uint8_t parity_count = 0;
-
-    // Start bit (must be 0)
-    bit = cfw_clock_data_recv_bit_default(self, timeout_us);
-    if (bit < 0) return bit;  // timeout or error
-    if (bit != 0) return CFW_ERR_FRAME;
+    // Start bit (must be 0). When timeout_us == 0, wait_clock checks the clock
+    // pin once and immediately returns CFW_ERR_TIMEOUT if the bus is idle high.
+    int8_t start = cfw_clock_data_recv_bit_default(self, timeout_us);
+    if (start < 0) return start;
+    if (start != 0) return CFW_ERR_FRAME;
 
     // 8 data bits, LSB first
+    uint8_t byte = 0;
+    uint8_t ones = 0;
     for (int i = 0; i < 8; i++) {
-        bit = cfw_clock_data_recv_bit_default(self, 2000);
+        int8_t bit = cfw_clock_data_recv_bit_default(self, 2000);
         if (bit < 0) return bit;
         if (bit) {
-            data |= (1 << i);
-            parity_count++;
+            byte |= (uint8_t)(1u << i);
+            ones++;
         }
     }
 
-    // Parity bit (odd parity)
-    bit = cfw_clock_data_recv_bit_default(self, 2000);
-    if (bit < 0) return bit;
-    if (bit) parity_count++;
-    if ((parity_count & 1) == 0) return CFW_ERR_PARITY;
+    // Odd parity bit
+    int8_t parity = cfw_clock_data_recv_bit_default(self, 2000);
+    if (parity < 0) return parity;
+    if (((ones + (uint8_t)parity) & 1u) != 1u) return CFW_ERR_PARITY;
 
     // Stop bit (must be 1)
-    bit = cfw_clock_data_recv_bit_default(self, 2000);
-    if (bit < 0) return bit;
-    if (bit != 1) return CFW_ERR_FRAME;
+    int8_t stop = cfw_clock_data_recv_bit_default(self, 2000);
+    if (stop < 0) return stop;
+    if (stop != 1) return CFW_ERR_FRAME;
 
-    return (int16_t)data;
+    return (int16_t)byte;
 }
 
 int16_t cfw_clock_data_send_byte_default(void *self, uint8_t byte) {
     cfw_wire_clock_data_t *w = cd(self);
-    uint8_t parity = 1;  // odd parity
 
-    // Request-to-send: pull clock low for >100us, then pull data low, release clock
-    w->hw->pin_mode(w->clock_pin, CFW_PIN_OUTPUT);
-    w->hw->pin_write(w->clock_pin, 0);
-    w->hw->delay_us(150);
+    // 1. Inhibit communication: pull clock low >= 100us (open-drain)
+    od_low(w, w->clock_pin);
+    w->hw->delay_us(120);
 
-    w->hw->pin_mode(w->data_pin, CFW_PIN_OUTPUT);
-    w->hw->pin_write(w->data_pin, 0);  // start bit
+    // 2. Request-to-send: pull data low (start bit), then release clock
+    od_low(w, w->data_pin);
+    w->hw->delay_us(10);
+    od_release(w, w->clock_pin);
 
-    // Release clock — keyboard will start clocking
-    w->hw->pin_mode(w->clock_pin, CFW_PIN_INPUT_PULLUP);
-
-    // Wait for keyboard to pull clock low
+    // 3. Wait for keyboard to pull clock low for start bit
     if (!wait_clock(self, 0, 15000)) {
         cfw_clock_data_release_default(self);
         return CFW_ERR_TIMEOUT;
     }
-
-    // Clock goes high — start bit consumed. Now 8 data bits.
-    wait_clock(self, 1, 2000);
-
-    for (int i = 0; i < 8; i++) {
-        uint8_t bit = (byte >> i) & 1;
-        parity ^= bit;
-
-        // Set data, wait for clock cycle
-        w->hw->pin_write(w->data_pin, bit);
-        if (!wait_clock(self, 0, 2000)) { cfw_clock_data_release_default(self); return CFW_ERR_TIMEOUT; }
-        wait_clock(self, 1, 2000);
+    if (!wait_clock(self, 1, 2000)) {
+        cfw_clock_data_release_default(self);
+        return CFW_ERR_TIMEOUT;
     }
 
-    // Parity bit
-    w->hw->pin_write(w->data_pin, parity);
-    if (!wait_clock(self, 0, 2000)) { cfw_clock_data_release_default(self); return CFW_ERR_TIMEOUT; }
-    wait_clock(self, 1, 2000);
+    // 4. Send 8 data bits, LSB first (open-drain only)
+    uint8_t ones = 0;
+    for (int i = 0; i < 8; i++) {
+        uint8_t bit = (byte >> i) & 1u;
+        ones += bit;
+        if (bit) {
+            od_release(w, w->data_pin);
+        } else {
+            od_low(w, w->data_pin);
+        }
+        if (!wait_clock(self, 0, 2000) || !wait_clock(self, 1, 2000)) {
+            cfw_clock_data_release_default(self);
+            return CFW_ERR_TIMEOUT;
+        }
+    }
 
-    // Release data for stop bit and ACK
-    w->hw->pin_mode(w->data_pin, CFW_PIN_INPUT_PULLUP);
+    // 5. Odd parity bit
+    if (!(ones & 1u)) {
+        od_release(w, w->data_pin);
+    } else {
+        od_low(w, w->data_pin);
+    }
+    if (!wait_clock(self, 0, 2000) || !wait_clock(self, 1, 2000)) {
+        cfw_clock_data_release_default(self);
+        return CFW_ERR_TIMEOUT;
+    }
 
-    // Stop bit (keyboard clocks it)
-    if (!wait_clock(self, 0, 2000)) { cfw_clock_data_release_default(self); return CFW_ERR_TIMEOUT; }
+    // 6. Stop bit: release data line
+    od_release(w, w->data_pin);
 
-    // ACK: keyboard pulls data low
+    // 7. Wait for keyboard ACK (data pulled low on clock falling edge)
+    if (!wait_clock(self, 0, 2000)) {
+        cfw_clock_data_release_default(self);
+        return CFW_ERR_TIMEOUT;
+    }
     uint8_t ack = w->hw->pin_read(w->data_pin);
-    wait_clock(self, 1, 2000);
+    if (!wait_clock(self, 1, 2000)) {
+        cfw_clock_data_release_default(self);
+        return CFW_ERR_TIMEOUT;
+    }
 
-    if (ack != 0) return CFW_ERR_NAK;
-
-    return CFW_OK;
+    cfw_clock_data_release_default(self);
+    return (ack == 0) ? CFW_OK : CFW_ERR_NAK;
 }

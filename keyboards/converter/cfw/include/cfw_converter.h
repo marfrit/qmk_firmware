@@ -47,6 +47,7 @@ typedef struct {
     cfw_keyboard_type_t type;
     uint16_t id;              // device ID from identify command (0xFFFF = unknown)
     uint8_t scan_set;         // active scan code set (1, 2, 3, or 0 = N/A)
+    uint8_t bat_status;       // self-test byte (PS/2: 0xAA=pass, 0xFC=fail, 0=none)
     bool bidirectional;       // can we send commands?
     bool has_ack;             // does it ACK commands?
     bool needs_slow_init;     // clone that needs generous delays

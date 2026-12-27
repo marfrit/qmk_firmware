@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // CFW — AVR Platform Driver
-// Pin I/O with open-collector emulation, timing via _delay_us/timer
+// Pin I/O (distinct push-pull vs open-collector emulation) & CTC Timer0 micros
 
 #include "cfw_avr.h"
 #include "gpio.h"
@@ -8,37 +8,75 @@
 #include "wait.h"
 #include <avr/io.h>
 
+// Track open-drain pins so avr_pin_write(pin, 1) releases open-collector pins
+// to input-pullup while driving CFW_PIN_OUTPUT pins push-pull HIGH (required
+// for TTL decoder/strobe buses such as IBM 5291).
+#define CFW_AVR_MAX_OD_PINS 8
+static cfw_pin_t avr_od_pins[CFW_AVR_MAX_OD_PINS];
+static uint8_t   avr_od_count = 0;
+
+static bool avr_is_od_pin(cfw_pin_t pin) {
+    for (uint8_t i = 0; i < avr_od_count; i++) {
+        if (avr_od_pins[i] == pin) return true;
+    }
+    return false;
+}
+
+static void avr_mark_od_pin(cfw_pin_t pin, bool is_od) {
+    for (uint8_t i = 0; i < avr_od_count; i++) {
+        if (avr_od_pins[i] == pin) {
+            if (!is_od) {
+                avr_od_pins[i] = avr_od_pins[--avr_od_count];
+            }
+            return;
+        }
+    }
+    if (is_od && avr_od_count < CFW_AVR_MAX_OD_PINS) {
+        avr_od_pins[avr_od_count++] = pin;
+    }
+}
+
 // ---- Pin control ----
-// AVR open-collector: output-low = drive low, input-pullup = release (high)
 
 static void avr_pin_mode(cfw_pin_t pin, cfw_pin_mode_t mode) {
     switch (mode) {
         case CFW_PIN_INPUT:
+            avr_mark_od_pin(pin, false);
             gpio_set_pin_input(pin);
             break;
         case CFW_PIN_INPUT_PULLUP:
+            avr_mark_od_pin(pin, false);
             gpio_set_pin_input_high(pin);
             break;
         case CFW_PIN_OUTPUT:
+            avr_mark_od_pin(pin, false);
             gpio_set_pin_output(pin);
             break;
         case CFW_PIN_OPEN_DRAIN:
-            // Open-drain on AVR: set output value to 0, then
-            // toggle between output (=driven low) and input-pullup (=released)
-            gpio_write_pin_low(pin);
-            gpio_set_pin_output(pin);
+            // Default to released (high-Z with pull-up) until written low
+            avr_mark_od_pin(pin, true);
+            gpio_set_pin_input_high(pin);
             break;
     }
 }
 
 static void avr_pin_write(cfw_pin_t pin, uint8_t value) {
-    if (value) {
-        // "High" for open-collector: release the line (input with pull-up)
-        gpio_set_pin_input_high(pin);
+    if (avr_is_od_pin(pin)) {
+        if (value) {
+            // Release open-collector line (high via pull-up)
+            gpio_set_pin_input_high(pin);
+        } else {
+            // Drive open-collector line low
+            gpio_write_pin_low(pin);
+            gpio_set_pin_output(pin);
+        }
     } else {
-        // "Low" for open-collector: drive the line low
-        gpio_write_pin_low(pin);
-        gpio_set_pin_output(pin);
+        // Push-pull output
+        if (value) {
+            gpio_write_pin_high(pin);
+        } else {
+            gpio_write_pin_low(pin);
+        }
     }
 }
 
@@ -49,61 +87,76 @@ static uint8_t avr_pin_read(cfw_pin_t pin) {
 // ---- Timing ----
 
 static void avr_delay_us(uint32_t us) {
-    wait_us(us);
+    while (us >= 1000UL) {
+        wait_ms(1);
+        us -= 1000UL;
+    }
+    if (us > 0) {
+        wait_us((uint16_t)us);
+    }
 }
 
 static uint32_t avr_micros(void) {
-    // QMK uses Timer 0 for its millisecond counter.
-    // Timer 0 runs at F_CPU/64 = 250kHz at 16MHz, so TCNT0
-    // increments every 4us. We combine the ms counter with
-    // TCNT0 for ~4us resolution — good enough for ADB bit
-    // timing (35/65us cells) and general timeout calculations.
-    //
-    // We must read TCNT0 and the ms counter atomically, and
-    // check for a pending overflow to avoid a race where TCNT0
-    // has wrapped but the ISR hasn't incremented the ms counter yet.
+    // QMK's platforms/avr/timer.c configures Timer 0 in CTC mode (WGM01,
+    // OCR0A = TIMER_RAW_TOP, prescaler 64 = 4us/tick at 16MHz), interrupting
+    // on OCF0A (TIMER0_COMPA_vect) — NOT TOV0 overflow.
+    // Check OCF0A so a pending compare match never causes a 1000us backwards jump.
     uint8_t sreg = SREG;
     cli();
-    uint32_t ms = timer_read32();
-    uint8_t tcnt = TCNT0;
-    if ((TIFR0 & _BV(TOV0)) && tcnt < 128) {
+    uint32_t ms   = timer_read32();
+    uint8_t  tcnt = TCNT0;
+#if defined(TIFR0) && defined(OCF0A)
+    if ((TIFR0 & _BV(OCF0A)) && tcnt < 128) {
         ms++;
     }
+#elif defined(TIFR) && defined(OCF0)
+    if ((TIFR & _BV(OCF0)) && tcnt < 128) {
+        ms++;
+    }
+#endif
     SREG = sreg;
     return ms * 1000UL + (uint32_t)tcnt * (64UL * 1000000UL / F_CPU);
 }
 
 // ---- Edge detection ----
-// Polling-based. The ISR handles the real-time edge detection;
-// this is only used during send_byte when we wait for clock edges
-// with the ISR disabled.
 
 static bool avr_wait_edge(cfw_pin_t pin, cfw_edge_t edge, uint32_t timeout_us) {
-    // Convert timeout to loop iterations. At 16MHz, each loop
-    // iteration is roughly 0.5-1µs depending on optimization.
-    // We use a generous loop count.
-    uint16_t timeout_loops = (timeout_us > 65535) ? 65535 : (uint16_t)timeout_us;
+    uint32_t start = avr_micros();
 
     if (edge == CFW_EDGE_FALLING) {
-        // Wait for pin to go high first (if it's already low)
-        while (!gpio_read_pin(pin) && timeout_loops) timeout_loops--;
-        // Now wait for it to go low
-        while (gpio_read_pin(pin) && timeout_loops) timeout_loops--;
+        while (!gpio_read_pin(pin)) {
+            if ((avr_micros() - start) >= timeout_us) return false;
+        }
+        while (gpio_read_pin(pin)) {
+            if ((avr_micros() - start) >= timeout_us) return false;
+        }
+        return true;
     } else if (edge == CFW_EDGE_RISING) {
-        while (gpio_read_pin(pin) && timeout_loops) timeout_loops--;
-        while (!gpio_read_pin(pin) && timeout_loops) timeout_loops--;
+        while (gpio_read_pin(pin)) {
+            if ((avr_micros() - start) >= timeout_us) return false;
+        }
+        while (!gpio_read_pin(pin)) {
+            if ((avr_micros() - start) >= timeout_us) return false;
+        }
+        return true;
+    } else if (edge == CFW_EDGE_ANY) {
+        uint8_t initial = gpio_read_pin(pin);
+        while (gpio_read_pin(pin) == initial) {
+            if ((avr_micros() - start) >= timeout_us) return false;
+        }
+        return true;
     }
 
-    return timeout_loops > 0;
+    return false;
 }
 
 // ---- Platform instance ----
 
 const cfw_platform_t cfw_avr_platform = {
-    .pin_mode   = avr_pin_mode,
-    .pin_write  = avr_pin_write,
-    .pin_read   = avr_pin_read,
-    .delay_us   = avr_delay_us,
-    .micros     = avr_micros,
-    .wait_edge  = avr_wait_edge,
+    .pin_mode  = avr_pin_mode,
+    .pin_write = avr_pin_write,
+    .pin_read  = avr_pin_read,
+    .delay_us  = avr_delay_us,
+    .micros    = avr_micros,
+    .wait_edge = avr_wait_edge,
 };
