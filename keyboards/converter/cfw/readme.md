@@ -1,60 +1,264 @@
 # CFW — Converter Framework for QMK
 
-Multi-platform keyboard converter architecture supporting vintage keyboards
-(AT/PS2, Terminal, IBM M4-1/M13 + TrackPoint, ADB, IBM 5291) via a pluggable
-3-layer design:
+CFW is a modular, multi-platform keyboard converter framework for QMK. It cleanly
+separates vintage keyboard protocols from electrical wire signaling and MCU
+peripherals so the same converter logic runs across **RP2040**, **STM32**, and
+**AVR** targets — from a $3 Pro Micro up to a fully hardware-offloaded dual-core
+RP2040 PIO + DMA + SIO FIFO showcase.
 
-- **Converter layer** — protocol handling and canonical 8x16 UNIMAP translation (`include/cfw_unimap.h`)
-- **Wire layer** — open-drain electrical abstraction (clock/data with >=100us command inhibit, muxstrobe)
-- **Platform layer** — MCU-specific I/O:
-  - **RP2040**: PIO1 (200 kHz, 160us inhibit + canary reply tagging) + ChibiOS `RP_DMA` circular ring + Dual-Core (`c1_main` via `RP_CORE1_START`) + hardware SIO FIFO; optional second PS/2 TrackPoint/mouse channel on PIO0 (`GP18`/`GP19`)
-  - **STM32**: ChibiOS PAL EXTI callback + native open-drain + Cortex-M DWT 1us clock; optional second PS/2 channel on `PB14`/`PB15`
-  - **AVR**: External interrupt ISR + 32-byte ring buffer + CTC Timer0 `OCF0A` microsecond clock; optional second PS/2 channel on `D2`/`D3`
+---
 
-## Supported converters
+## Architecture
 
-| Converter | Protocols | Keyboards | Build flag |
-|-----------|-----------|-----------|------------|
-| IBM PC | AT, PS/2, Terminal (Set 2 / Set 3) | Model M, Model F, M4-1/M13, AT/PS2 keyboards | `CFW_CONVERTER=ibmpc` (default) |
-| ADB | Apple Desktop Bus | Apple Standard, AEK, AEKII, ISO | `CFW_CONVERTER=adb` |
-| IBM 5291 | Muxstrobe (capsense) | IBM 5291 Displaywriter "Bigfoot" | `CFW_CONVERTER=ibm5291` |
+CFW uses a strict 3-layer stack plus a canonical **8×16 UNIMAP** matrix:
 
-## Supported platforms & pinouts
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│  QMK Core (keymap, layers, tap-hold, NKRO, USB HID, PS/2 mouse/TP)     │
+│        ▲                                                │              │
+│        │ matrix_scan_custom()                           │ led_update_kb│
+├────────┴────────────────────────────────────────────────▼──────────────┤
+│  Layer 3 — Converter  (converters/ibmpc.c, adb.c, ibm5291.c)           │
+│    Protocol state machines, boot identification, BAT status, LEDs,     │
+│    scancode translation -> canonical 8x16 UNIMAP (include/cfw_unimap.h)│
+├────────────────────────────────────────────────────────────────────────┤
+│  Layer 2 — Wire       (include/cfw_wire.h, wire/)                      │
+│    Electrical framing & bus control:                                   │
+│      - CFW_WIRE_CLOCK_DATA : PS/2 / AT / ADB (open-drain, >=100us      │
+│                              clock inhibit during commands)            │
+│      - CFW_WIRE_MUXSTROBE  : Decoder + capsense strobe (IBM 5291)      │
+├────────────────────────────────────────────────────────────────────────┤
+│  Layer 1 — Platform   (platforms/{rp2040,stm32,avr}/)                  │
+│    MCU-specific GPIO, microsecond timing, and hardware offload:        │
+│      - RP2040 : PIO1 (200 kHz, canary reply bit) + ChibiOS RP_DMA      │
+│                 circular ring + Core 1 (c1_main) + hardware SIO FIFO   │
+│      - STM32  : ChibiOS PAL EXTI callback + native open-drain + DWT 1us│
+│      - AVR    : INT1 falling-edge ISR + 32B ring + CTC Timer0 OCF0A 4us│
+└────────────────────────────────────────────────────────────────────────┘
+```
 
-| Target | MCU | Keyboard (DATA / CLK) | TrackPoint / Mouse (DATA / CLK) | Mouse Driver |
-|--------|-----|-----------------------|---------------------------------|--------------|
-| `converter/cfw/rp2040` | RP2040 (Pi Pico / KB2040) | `GP20` / `GP21` (PIO1 + DMA + Core 1) | `GP18` / `GP19` (PIO0) | `vendor` |
-| `converter/cfw/stm32` | STM32F411 (Black Pill) | `B12` / `B13` (PAL EXTI) | `B14` / `B15` | `busywait` |
-| `converter/cfw/avr` | ATmega32U4 (Pro Micro) | `D0` / `D1` (INT1 ISR) | `D2` / `D3` | `busywait` |
+### Canonical 8×16 UNIMAP (`include/cfw_unimap.h`)
 
-## Compile-time options
+Every converter translates native keyboard scancodes into a single canonical
+`8 × 16` matrix (`pos = 0x00..0x7F`, `row = pos >> 4`, `col = pos & 0x0F`):
 
-| Option | Effect |
-|--------|--------|
-| `CFW_POWER_PIN=<pin>` | Drives `<pin>` HIGH in `keyboard_pre_init_kb()` before keyboard/TrackPoint init (e.g., `CFW_POWER_PIN=GP16` for switched-5V RP2040 converter PCBs) |
-| `CFW_PS2_MOUSE_ENABLE=yes` | Enables the second PS/2 channel (`PS2_MOUSE_ENABLE=yes`) |
-| `ibm_trackpoint_mode=yes` | Auto-enables the second PS/2 channel and tunes it for IBM M4-1 / M13 TrackPoints: Remote Mode (`PS2_MOUSE_USE_REMOTE_MODE`), 3x X/Y multiplier, and right-button hold-to-scroll (divisor 8). Gracefully disables polling if no mouse ACKs reset. |
+- `0x00..0x03`: Kana, Volume Down, Volume Up, Mute
+- `0x04..0x67`: Standard USB HID Usage Page `0x07` (`0x04` = `A` … `0x2C` = Space … `0x4D` = End, `0x65` = App)
+- `0x68..0x73`: `F13`..`F24` (ADB Power maps to `F24` at `0x73`)
+- `0x74..0x77`: Japanese keys (`JYEN`, `RO`, `HENK`, `MHEN`)
+- `0x78..0x7F`: Modifiers (`LCTL`, `LSFT`, `LALT`, `LGUI`, `RCTL`, `RSFT`, `RALT`, `RGUI`)
+
+Because every converter targets the same 8×16 space, one unified `LAYOUT` in
+`info.json` and `keymaps/default/keymap.c` works across IBM PC, Apple ADB, and
+IBM 5291 without dropping keys.
+
+---
+
+## RP2040 Dual-Core + PIO + DMA + SIO FIFO Showcase
+
+On RP2040, CFW intentionally exercises the RP2040's hardware offload capabilities
+as a complete working ChibiOS reference implementation:
+
+```
+   PS/2 Keyboard (5V <-> 3.3V level shifter, GP20 DATA / GP21 CLK)
+        │
+        ▼
+   ┌─────────────────────────────┐
+   │  PIO1 SM (200 kHz = 5us/cyc)│  - 160us clock-low inhibit before every TX
+   │  Inverted OE open-drain     │  - Canary reply tag: `mov isr, ::y` (0xa0d2)
+   │  Manual push (no 0 frames)  │    lands at bit 20 (0x00100000) on replies
+   └─────────────┬───────────────┘
+                 │ DREQ (PIO1_RX) — zero CPU involvement
+                 ▼
+   ┌─────────────────────────────┐
+   │  ChibiOS RP_DMA Channel     │  - 256 x 32-bit circular ring (1024B aligned)
+   │  Hardware write-addr wrap   │  - Lock-free WRITE_ADDR vs dma_read_idx
+   └─────────────┬───────────────┘
+                 │
+                 ▼
+   ┌─────────────────────────────┐     Hardware SIO FIFO (rp_fifo.h)
+   │  Core 1 (ChibiOS c1_main)   │──── Core1->Core0: packed (row, col, pressed)
+   │  RP_CORE1_START = TRUE      │◄─── Core0->Core1: LED mask commands
+   │  PICO_DUAL_CORE = yes       │
+   └─────────────────────────────┘
+                 │
+                 ▼
+   ┌─────────────────────────────┐
+   │  Core 0 (QMK Main Loop)     │  - Drains SIO FIFO in matrix_scan_custom()
+   │  USB HID + Optional PIO0    │  - Optional TrackPoint on PIO0 (GP18/GP19)
+   │  TrackPoint (ps2_vendor.c)  │
+   └─────────────────────────────┘
+```
+
+**PIO Frame Format (32-bit word in DMA ring buffer):**
+```
+  [31]    Stop bit (must be 1)
+  [30]    Odd parity bit
+  [29:22] Data byte (8 bits, LSB-first shifted into normal order)
+  [21]    Start bit (must be 0)
+  [20]    Canary reply bit (1 = reply to host command, 0 = unsolicited scancode)
+  [19:0]  Unused
+```
+
+Unrecognized/corrupted frames fail start/stop/parity validation before the canary
+bit is trusted. Unsolicited keypresses arriving while Core 1 is waiting for a
+command reply are sorted into `msg_buffer` and never dropped.
+
+---
+
+## Supported Converters
+
+| Converter | Build Flag | Protocols & Keyboards | Notes |
+|-----------|------------|-----------------------|-------|
+| **IBM PC** | `CFW_CONVERTER=ibmpc` *(default)* | AT, PS/2, IBM Terminal (Scan Code Set 2 & Set 3): Model M, Model F, M4-1, M13, generic AT/PS2 | Inhibits bus ≥100 µs per command, reads BAT status (`0xAA`/`0xFC`) into `info->bat_status`, auto-switches terminal IDs to Set 3, resolves multi-byte `F0`/`E0`/`E1` sequences in a single scan, supports Lock LEDs. |
+| **Apple ADB** | `CFW_CONVERTER=adb` | Apple Standard (M0116), Extended (M0115), AEKII (M3501), Adjustable (M1242), ISO variants | Single-wire open-collector bit-banged timing (65 µs start-bit tolerance), upgrades AEK handler `0x02 → 0x03` for independent right modifiers (preserving device address 2 in Reg 3), active-LOW Reg 2 LEDs, ISO `0x32`/`0x0A` swap, Power key (`0x7F`). |
+| **IBM 5291** | `CFW_CONVERTER=ibm5291` | IBM 5291 "Bigfoot" capacitive buckling spring (DA-15 muxstrobe) | Single-pass polled `scan_matrix` over 96 muxstrobe addresses with 2-scan shift-register debounce; no keyboard CPU or LEDs. |
+
+---
+
+## Supported MCU Platforms & Pinouts
+
+| Target | MCU / Board | Primary Keyboard (DATA / CLK) | Secondary TrackPoint / Mouse (DATA / CLK) | Keyboard Driver | Mouse Driver |
+|--------|-------------|-------------------------------|-------------------------------------------|-----------------|--------------|
+| `converter/cfw/rp2040` | RP2040 (Pi Pico, KB2040, Waveshare RP2040-Zero) | `GP20` / `GP21` *(CLOCK must be DATA + 1)* | `GP18` / `GP19` *(CLOCK must be DATA + 1)* | PIO1 + RP_DMA + Core 1 | `vendor` (PIO0) |
+| `converter/cfw/stm32` | STM32F411 (WeAct Black Pill v3) | `B12` / `B13` | `B14` / `B15` | ChibiOS PAL EXTI + native open-drain + DWT 1 µs | `busywait` (Remote Mode) |
+| `converter/cfw/avr` | ATmega32U4 (Pro Micro) | `D0` / `D1` (`INT1`) | `D2` / `D3` | INT1 ISR + 32B ring + Timer0 CTC `OCF0A` | `busywait` (Remote Mode) |
+
+### Electrical Notes
+
+- **5V ↔ 3.3V Level Shifting:** RP2040 GPIOs are **not 5V-tolerant**. Use a
+  bidirectional MOSFET level shifter (e.g., BSS138) on CLK and DATA between a 5V
+  PS/2/ADB keyboard and an RP2040. STM32F411 `PB12`–`PB15` are 5V-tolerant (`FT`)
+  in open-drain mode with external pull-ups to 5V, though level shifting is still
+  recommended for clean margins. ATmega32U4 Pro Micro (5V/16 MHz) connects
+  directly with pull-ups (2.2–4.7 kΩ recommended).
+- **Open-Drain Safety:** All CFW clock/data drivers use open-drain /
+  open-collector signaling (pull LOW to assert `0`, release to high-Z/pull-up
+  for `1`) and never drive push-pull HIGH onto a shared bus. Push-pull
+  `CFW_PIN_OUTPUT` is preserved separately for TTL muxstrobe buses (IBM 5291).
+- **Command Inhibition:** Every PS/2 wire driver (`clock_data_default`, AVR,
+  STM32, and RP2040 PIO) inhibits the keyboard by pulling CLOCK low for ≥100 µs
+  (120 µs in software drivers, 160 µs in RP2040 PIO) before host-to-device
+  commands.
+
+---
+
+## Compile-Time & Configuration Options
+
+| Option | Default | Effect |
+|--------|---------|--------|
+| `CFW_CONVERTER=<name>` | `ibmpc` | Selects keyboard converter: `ibmpc`, `adb`, or `ibm5291`. |
+| `CFW_POWER_PIN=<pin>` | *(unset)* | Compile-time option. Drives `<pin>` HIGH in `keyboard_pre_init_kb()` and waits `CFW_POWER_ON_DELAY_MS` (default `50` ms) before initializing the keyboard/TrackPoint (e.g., `CFW_POWER_PIN=GP16` for switched-5V RP2040 converter PCBs). |
+| `CFW_PS2_MOUSE_ENABLE=yes` | `no` | Enables the second PS/2 channel (`PS2_MOUSE_ENABLE=yes`) for a PS/2 mouse or TrackPoint. Uses Stream Mode by default on RP2040 (`vendor` PIO0), or Remote Mode on STM32/AVR (`busywait`). |
+| `ibm_trackpoint_mode=yes` | `no` | Configuration option (also accepts `IBM_TRACKPOINT_MODE=yes` or `#define IBM_TRACKPOINT_MODE`). Auto-enables the second PS/2 channel and configures IBM M4-1 / M13 TrackPoint tuning: `PS2_MOUSE_USE_REMOTE_MODE` (avoids stream-mode click-release spam), `PS2_MOUSE_X/Y_MULTIPLIER = 3`, right-button hold-to-scroll (`PS2_MOUSE_SCROLL_BTN_MASK = (1 << PS2_MOUSE_BTN_RIGHT)`, `PS2_MOUSE_SCROLL_BTN_SEND = 300`, divisors `8`). |
+| `CFW_IBMPC_BAT_TIMEOUT_MS` | `2000` | Override in `config.h` (e.g., `10000`) for very slow IBM AT 84-key keyboards with long power-on self-tests. |
+| `CFW_ADB_BOOT_DELAY_US` | `500000` | Override in `config.h` (e.g., `2000000`) for slow-booting ADB keyboards. |
+
+**Graceful absent-mouse handling:** In `drivers/ps2/ps2_mouse.c`, `ps2_mouse_init()`
+retries `PS2_MOUSE_RESET` (`0xFF`) once; if no mouse ACKs, `ps2_mouse_active` is
+set to `false` so polling is disabled. You can flash a single `ibm_trackpoint_mode=yes`
+firmware and still plug in a plain Model M without mouse-polling stalls.
+
+---
 
 ## Building
 
+From the `qmk_firmware` root:
+
 ```bash
-# IBM Model M4-1 / M13 with TrackPoint + switched 5V power on RP2040
+# IBM Model M4-1 / M13 (keyboard + TrackPoint + switched 5V power) on RP2040
 make converter/cfw/rp2040:default ibm_trackpoint_mode=yes CFW_POWER_PIN=GP16
 
-# Generic PS/2 mouse (stream mode) on RP2040
+# RP2040 with generic PS/2 mouse (stream mode on PIO0)
 make converter/cfw/rp2040:default CFW_PS2_MOUSE_ENABLE=yes
 
-# IBM TrackPoint mode on STM32 or AVR
+# IBM TrackPoint mode on STM32 Black Pill or AVR Pro Micro
 make converter/cfw/stm32:default ibm_trackpoint_mode=yes
 make converter/cfw/avr:default ibm_trackpoint_mode=yes
 
-# Standard keyboard-only builds
+# Keyboard-only builds across all 3 MCU families
 make converter/cfw/rp2040:default
 make converter/cfw/stm32:default
 make converter/cfw/avr:default
+
+# Alternative converters
 make converter/cfw/rp2040:default CFW_CONVERTER=adb
 make converter/cfw/avr:default CFW_CONVERTER=ibm5291
+```
 
-# Host simulation & audit test suite (no hardware required)
+---
+
+## Dual PS/2 on ATmega32U4: Feasibility & AVR Timing Notes
+
+**Can a 16 MHz ATmega32U4 (Pro Micro) handle two PS/2 interfaces?**
+**Yes — with trade-offs depending on the second channel's driver:**
+
+1. **Current default (`INT1` ISR keyboard + `ps2_busywait` Remote Mode TrackPoint):**
+   - Fits comfortably in flash (~22.5 KB / 78% of ATmega32U4's 28 KB).
+   - Keyboard `INT1` ISR (~4–6 µs in C out of a 30–50 µs PS/2 clock half-cycle)
+     can preempt `ps2_busywait`, so keystrokes are buffered safely into the
+     32-byte ring buffer.
+   - **Trade-off:** Each Remote Mode mouse poll (`0xEB` + 4-byte response) takes
+     ~4–5 ms of busy-wait polling, lowering the main loop scan rate (~150–200 Hz
+     while active), and simultaneous keyboard `INT1` + LUFA USB interrupts can
+     occasionally cause a tight 50 µs `ps2_busywait` timeout to drop a single
+     mouse packet while typing and moving the TrackPoint at the same time.
+2. **Hardware-optimal AVR upgrade (`INT1` keyboard + hardware `USART1` TrackPoint):**
+   - The ATmega32U4 has a hardware synchronous `USART1` (`XCK1` on `PD5`, `RXD1`
+     on `PD2`, `TXD1` on `PD3`) supported by QMK's `PS2_DRIVER = usart`.
+   - Offloading the TrackPoint to `USART1` reduces mouse interrupts from 11
+     bit-edges/byte to 1 byte-ready interrupt/ms and eliminates busy-wait stalls
+     entirely — making dual PS/2 completely solid on ATmega32U4 if you wire
+     mouse CLK to `D5` and DATA to `D2`.
+3. **Why RP2040 / STM32 are still cleaner for M4-1 / M13:**
+   - RP2040 runs keyboard on **PIO1 + DMA + Core 1** and TrackPoint on **PIO0**
+     with zero CPU bit-banging and zero USB jitter.
+   - STM32F411 (100 MHz, 512 KB flash, native open-drain, EXTI on every pin)
+     has >6× the CPU headroom of AVR.
+
+**About AVR assembly vs. C:**
+For PS/2 (10–16.7 kHz = 480–800 cycles per half-clock at 16 MHz) with LUFA
+hardware USB, a clean C ISR has plenty of timing margin. Hand-tuned AVR
+assembly (as in some classic TMK/Hasu drivers) mattered mainly for tighter
+pulse-width protocols like **ADB** (35 µs vs. 65 µs cells) or software-USB
+(V-USB) where C `wait_us(1)` polling loop overhead skews microsecond
+measurements across compiler versions. CFW avoids fragile assembly by using
+hardware timers (`TCNT0` CTC `OCF0A` on AVR, `DWT->CYCCNT` on STM32, 64-bit
+timer + PIO on RP2040).
+
+---
+
+## Testing (No Hardware Required)
+
+CFW includes a host simulation and regression test suite under `tests/` that
+compiles natively with `-Wall -Wextra -Werror` and exercises the **real**
+`cfw_matrix.c`, `wire/clock_data_default.c`, `converters/{ibmpc,adb,ibm5291}.c`,
+and `wire/ps2_isr_common.h` against bit-level virtual hardware models:
+
+```bash
 make -C keyboards/converter/cfw/tests test
 ```
+
+- `tests/test_ibmpc_sim.c` (40 assertions): MF2 `0xAB83` identification, exact
+  UNIMAP coordinates for `"Hello World!"`, single-scan `F0`/`E0`/`E1` Pause
+  decode via real `cfw_matrix_scan()`, RALT vs `'L'` non-collision, Set 3
+  terminal switch, and BAT failure (`0xFC`) surfacing.
+- `tests/test_audit_verify.c` (34 assertions): Bit-level virtual PS/2 bus
+  verifying ≥100 µs inhibit, zero push-pull HIGH contention, `CFW_OK` contract,
+  and LED transmission; virtual-time ADB bus verifying Reg 3 address (`0x62`),
+  active-LOW LEDs, 44 µs start bit, and high-scancode 8×16 UNIMAP mapping;
+  muxstrobe 5291 mock verifying `addr >= 64` 8×16 UNIMAP mapping and single
+  scan per tick; PS/2 ISR and RP2040 PIO `0xa0d2` canary-bit math.
+
+---
+
+## Adding a New Converter or Platform
+
+- **New converter:** Implement `cfw_converter_t` (`identify`, `init`,
+  `next_event` *or* `scan_matrix`, `set_leds`) translating native scancodes into
+  `include/cfw_unimap.h`, add a `CFW_CONVERTER=<name>` branch in `rules.mk`, and
+  register it in `cfw_qmk.c`.
+- **New platform:** Implement `cfw_platform_t` (`pin_mode`, `pin_write`,
+  `pin_read`, `delay_us`, `micros`, `wait_edge`) and an optimized wire driver
+  honoring `cfw_wire.h` (`send_byte()` inhibits ≥100 µs and returns `CFW_OK`),
+  then add a board subfolder (`keyboard.json`, `config.h`, `rules.mk`).
