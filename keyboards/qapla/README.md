@@ -1,137 +1,108 @@
 # QAP'LA — QMK As Process, Linux Adaptation
 
-QAP'LA runs QMK firmware as a userspace process. It grabs your physical
-keyboard via evdev, processes keystrokes through QMK (layers, macros,
-tap-dance, combos — the full feature set), and outputs via a virtual
-keyboard. Your keyboard becomes fully programmable without flashing
-any firmware.
+QAP'LA runs upstream QMK firmware as a userspace process. On Linux it grabs your
+physical keyboard via `evdev`, processes keystrokes through QMK (layers, macros,
+tap-dance, combos), and emits keystrokes via a virtual `uinput` keyboard. On
+Windows it intercepts mapped Virtual Keys via `WH_KEYBOARD_LL` and re-emits via
+`SendInput`.
 
-Vial GUI support is included: connect Vial to the virtual UHID device
-and remap your keyboard live.
+> **Vial GUI users:** This upstream QMK build provides **VIA** raw HID support
+> (no Vial protocol). For full native Vial GUI support (live macros, combos,
+> tap-dance, key overrides), use [mughwI'](https://github.com/marfrit/mughwi).
 
 ```
 ┌──────────────┐     ┌─────────┐     ┌──────────────┐
-│ Physical KB   │────▶│  QAP'LA │────▶│ Virtual KB    │
-│ (evdev grab)  │     │  (QMK)  │     │ (uinput)      │
+│ Physical KB  │────▶│  QAP'LA │────▶│ Virtual KB   │
+│ (evdev/hook) │     │  (QMK)  │     │ (uinput/Win) │
 └──────────────┘     └────┬────┘     └──────────────┘
                           │
                      ┌────▼────┐
-                     │  Vial   │
+                     │   VIA   │
                      │ (UHID)  │
                      └─────────┘
 ```
 
-## Quick Start
+## Quick Start (Linux)
 
 ```sh
 # Build
-qmk compile -kb qapla -km default
+make qapla:default
+# (or: qmk compile -kb qapla -km default)
 
-# Run (auto-detects keyboards)
+# Run (auto-detects keyboards across /dev/input/event*)
 sudo ./qapla_default.elf
 
-# Run with a specific device
+# Run with specific device(s)
 sudo QAPLA_EVDEV=/dev/input/event3 ./qapla_default.elf
-
-# Stop: Ctrl+C or kill — keyboard is automatically ungrabbed
 ```
 
 ## Building
 
-QAP'LA uses the standard QMK build system with `MCU = linux`:
+### Linux
 
 ```sh
-# Set up QMK (if not already)
-qmk setup
-
-# Compile
-qmk compile -kb qapla -km default
-
-# The output is an ELF binary: qapla_default.elf
+make qapla:default
+# Produces: qapla_default.elf
 ```
 
-### Cross-compilation
-
-QAP'LA targets aarch64 and x86_64 natively. For cross-compilation,
-set `CC` in `platforms/linux/platform.mk` or override on the command line:
+### Windows (cross-compiled from Linux with mingw-w64)
 
 ```sh
-make qapla:default CC=aarch64-linux-gnu-gcc
+make qapla_win:default
+# Produces: qapla_win_default.exe
 ```
 
-## Running
+Requires `x86_64-w64-mingw32-gcc`.
+
+## Running (Linux)
 
 ### Permissions
 
 QAP'LA needs access to:
-- `/dev/input/event*` (read) — to grab the physical keyboard
-- `/dev/uinput` (write) — to create the virtual keyboard
-- `/dev/uhid` (read/write) — for Vial GUI support
+- `/dev/input/event*` (read) — to grab physical keyboards
+- `/dev/uinput` (write) — to create the virtual keyboard (abort-on-failure to prevent lockout)
+- `/dev/uhid` (read/write) — for raw HID / VIA support
+- `/dev/hidraw*` (read/write for `1209:4b42`) — for non-root VIA/WebHID access
 
-Run as root, or install the udev rules (see below).
+Run as root, or install the udev rules below.
 
 ### Environment Variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `QAPLA_EVDEV` | *(auto-detect)* | Comma-separated evdev device paths. Example: `/dev/input/event3,/dev/input/event4`. When unset, QAP'LA scans all `/dev/input/event*` devices and grabs those with `KEY_A` capability (i.e., keyboards). Supports multi-interface keyboards (up to 8 devices). |
+| `QAPLA_EVDEV` | *(auto-detect)* | Comma-separated evdev device paths (e.g., `/dev/input/event3,/dev/input/event4`). When unset, dynamically scans all `/dev/input/event*` nodes (including `event32+`) and grabs keyboards with `KEY_A` capability (up to 8 devices). |
 
 ### EEPROM (Persistent Storage)
 
-QMK settings (keymaps, Vial config, lighting) persist in a file:
+QMK settings and VIA dynamic keymaps persist atomically (temp file + `fsync` + `rename`, mode `0600`) in:
 
 | Platform | Path |
 |----------|------|
-| Linux | `~/.config/qapla/eeprom.bin` |
-| macOS | `~/.config/qapla/eeprom.bin` |
-| Windows | `%APPDATA%\qapla\eeprom.bin` |
+| Linux | `$XDG_CONFIG_HOME/qapla/eeprom.bin` or `~/.config/qapla/eeprom.bin` |
+| Windows | `%APPDATA%\qapla\eeprom.bin` (fallback: `%LOCALAPPDATA%`, `%USERPROFILE%\.config\qapla`) |
 
-The directory is created automatically. Delete the file to reset to defaults.
-The file is 16 KB (matching `EEPROM_SIZE` in `config.h`).
+If no user config directory can be resolved, EEPROM stays in-memory only (no `/tmp` fallback).
+`mughwI'` uses a separate `eeprom_vial.bin` filename so both binaries can coexist cleanly.
+Delete the file to reset to defaults. Size is 16 KB (`EEPROM_SIZE`).
 
-### Vial GUI
-
-QAP'LA creates a UHID device that Vial recognizes automatically.
-The device appears as "QAP'LA mughwI'" with serial `vial:f64c2b3c`.
-
-1. Start QAP'LA
-2. Open [Vial](https://get.vial.today/) (v0.7+)
-3. Your keyboard appears — remap keys, configure layers, set macros
-
-Changes made in Vial are saved to the EEPROM file and persist across restarts.
-
-## Installation
+## Installation (Linux)
 
 ### udev Rules (recommended)
-
-Install the udev rules to run QAP'LA without root:
 
 ```sh
 sudo cp extra/99-qapla.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 sudo udevadm trigger
-```
-
-Then add your user to the `input` group:
-
-```sh
 sudo usermod -aG input $USER
 # Log out and back in for the group change to take effect
 ```
 
-### systemd Service
-
-Install as a user service that starts on login:
+### systemd User Service
 
 ```sh
-# Copy the binary somewhere permanent
 sudo install -m 755 qapla_default.elf /usr/local/bin/qapla
-
-# Install the service file
 mkdir -p ~/.config/systemd/user
 cp extra/qapla.service ~/.config/systemd/user/
-
-# Enable and start
 systemctl --user daemon-reload
 systemctl --user enable --now qapla
 ```
@@ -143,55 +114,46 @@ systemctl --user status qapla
 journalctl --user -u qapla -f
 ```
 
-To specify a device, edit the service and add to the `Environment` line:
-
-```sh
-systemctl --user edit qapla
-# Add: Environment=QAPLA_EVDEV=/dev/input/event3
-```
-
 ## Features
 
-| Feature | Linux | Windows | macOS |
-|---------|:-----:|:-------:|:-----:|
-| Key remapping (layers, macros, etc.) | ✓ | ✓ | ✓ |
-| Mouse keys | ✓ | ✓ | ✗ |
-| Vial GUI | ✓ | ✗ | ✗ |
-| Multi-device grab | ✓ (up to 8) | N/A | ✓ |
+| Feature | Linux | Windows | macOS (WIP) |
+|---------|:-----:|:-------:|:-----------:|
+| Key remapping (104/105-key, layers, macros) | ✓ | ✓ | WIP (no keyboard target yet) |
+| Unmapped key passthrough (media/Fn) | ✗ (evdev grab) | ✓ | WIP |
+| Mouse keys (move, wheel, hwheel, buttons) | ✓ | ✓ | ✗ |
+| VIA raw HID | ✓ | ✗ | ✗ |
+| Vial GUI | Use [mughwI'](https://github.com/marfrit/mughwi) | ✗ | ✗ |
+| Multi-device grab | ✓ (up to 8) | N/A | WIP |
 | Consumer/system keys | ✗ | ✗ | ✗ |
-| NKRO | ✗ | ✗ | ✗ |
+| NKRO | ✗ (6KRO) | ✗ (6KRO) | ✗ |
 
 ## Other Platforms
 
 ### Windows
 
+Uses `WH_KEYBOARD_LL` for input (mapping all 105 standard ISO/ANSI Virtual Keys;
+unmapped keys such as volume/media/Fn pass straight through via `CallNextHookEx`)
+and `SendInput` (with `KEYEVENTF_EXTENDEDKEY` and hardware scan codes) for output.
+Run as Administrator to intercept elevated windows. Anti-cheat software may block
+low-level keyboard hooks.
+
+### macOS (Experimental / WIP)
+
+`platforms/darwin/` and `tmk_core/protocol/darwin/darwin.c` are work-in-progress
+scaffolding only — there is no `keyboards/qapla_mac` target or `macho` build rule
+yet, and Karabiner DriverKit output is still TODO.
+
+## Testing
+
 ```sh
-# Cross-compile from Linux
-qmk compile -kb qapla_win -km default
-# Produces: qapla_win_default.exe
+python3 keyboards/qapla/tests/run_tests.py
 ```
-
-Uses low-level keyboard hooks (`WH_KEYBOARD_LL`) for input and `SendInput`
-for output. No driver installation needed. May need to run as Administrator
-to intercept elevated windows. Anti-cheat software may block keyboard hooks.
-
-EEPROM: `%APPDATA%\qapla\eeprom.bin`
-
-### macOS
-
-Uses either the Karabiner DriverKit backend (true device seize, recommended)
-or CGEventTap (no driver needed, requires Input Monitoring permission).
-See `tmk_core/protocol/darwin/darwin.c` for Karabiner installation instructions.
-
-EEPROM: `~/.config/qapla/eeprom.bin`
 
 ## Known Limitations
 
-- **Consumer/system keys** (volume, brightness, media) are not forwarded yet
-- **NKRO** sends are stubbed — 6KRO works fine for normal use
-- **LED feedback** (Caps/Num/Scroll Lock) is not forwarded to the physical keyboard
-- The Vial serial `vial:f64c2b3c` is hardcoded — if you run multiple instances,
-  Vial will see them as the same device
+- **Consumer/system keys** (volume, brightness, media) are not forwarded on Linux (`EXTRAKEY_ENABLE` output is stubbed); on Windows unmapped media VKs pass through directly to the OS.
+- **NKRO** sends are stubbed — 6KRO works for normal use.
+- **LED feedback** (Caps/Num/Scroll Lock) is not forwarded to physical Linux keyboards.
 
 ## License
 

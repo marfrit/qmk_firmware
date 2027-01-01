@@ -58,6 +58,7 @@
 //   │  suppress)    │         └───────────────────┘
 //   └──────────────┘
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -196,6 +197,8 @@ static void hid_device_added(void *ctx, IOReturn result, void *sender,
 
 static bool init_hid_manager(void) {
     if (pipe(hid_pipe) < 0) return false;
+    fcntl(hid_pipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(hid_pipe[1], F_SETFL, O_NONBLOCK);
 
     hid_manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
     if (!hid_manager) return false;
@@ -274,9 +277,35 @@ static CGEventRef event_tap_callback(
         else if (type == kCGEventKeyUp)
             key_state[keycode] = 0;
         else if (type == kCGEventFlagsChanged) {
-            // Toggle based on current modifier state
+            // Inspect the specific modifier mask for this keycode rather than flags != 0
             CGEventFlags flags = CGEventGetFlags(event);
-            key_state[keycode] = (flags != 0) ? 1 : 0;
+            CGEventFlags mask  = 0;
+            switch (keycode) {
+                case kVK_Shift:
+                case kVK_RightShift:
+                    mask = kCGEventFlagMaskShift;
+                    break;
+                case kVK_Control:
+                case kVK_RightControl:
+                    mask = kCGEventFlagMaskControl;
+                    break;
+                case kVK_Option:
+                case kVK_RightOption:
+                    mask = kCGEventFlagMaskAlternate;
+                    break;
+                case kVK_Command:
+                case kVK_RightCommand:
+                    mask = kCGEventFlagMaskCommand;
+                    break;
+                case kVK_CapsLock:
+                    mask = kCGEventFlagMaskAlphaShift;
+                    break;
+                default:
+                    break;
+            }
+            if (mask) {
+                key_state[keycode] = (flags & mask) ? 1 : 0;
+            }
         }
     }
 
@@ -313,9 +342,21 @@ static bool init_event_tap(void) {
 // TODO: When Karabiner dext client is implemented, use
 // async_post_report() for the Karabiner backend instead of CGEventPost.
 
+static CGEventFlags current_cg_flags = 0;
+
+static CGEventFlags mods_to_cg_flags(uint8_t mods) {
+    CGEventFlags f = 0;
+    if (mods & ((1 << 0) | (1 << 4))) f |= kCGEventFlagMaskControl;
+    if (mods & ((1 << 1) | (1 << 5))) f |= kCGEventFlagMaskShift;
+    if (mods & ((1 << 2) | (1 << 6))) f |= kCGEventFlagMaskAlternate;
+    if (mods & ((1 << 3) | (1 << 7))) f |= kCGEventFlagMaskCommand;
+    return f;
+}
+
 static void post_key(uint16_t vk, int pressed) {
     CGEventRef event = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)vk, pressed);
     if (event) {
+        CGEventSetFlags(event, current_cg_flags);
         CGEventSetIntegerValueField(event, kCGEventSourceUserData, 0x51415041);
         CGEventPost(kCGHIDEventTap, event);
         CFRelease(event);
@@ -330,6 +371,7 @@ static uint8_t prev_keys[6];
 static uint8_t prev_mods;
 
 static void darwin_send_keyboard(report_keyboard_t *report) {
+    current_cg_flags = mods_to_cg_flags(report->mods);
     uint8_t mod_hid[] = {0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7};
     for (int i = 0; i < 8; i++) {
         uint8_t old_bit = (prev_mods >> i) & 1;

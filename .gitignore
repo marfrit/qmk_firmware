@@ -13,6 +13,7 @@
 .clang_complete
 .build/
 *.elf
+*.exe
 *.log
 *.lss
 *.lst

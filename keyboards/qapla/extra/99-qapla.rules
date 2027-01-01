@@ -1,4 +1,4 @@
-# QAP'LA udev rules — allow non-root access to input devices, uinput, and uhid
+# QAP'LA udev rules — allow non-root access to input devices, uinput, uhid, and hidraw
 #
 # Install: sudo cp 99-qapla.rules /etc/udev/rules.d/
 #          sudo udevadm control --reload-rules && sudo udevadm trigger
@@ -7,8 +7,11 @@
 # uinput: allow input group to create virtual input devices
 KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input"
 
-# uhid: allow input group to create virtual HID devices (for Vial)
+# uhid: allow input group to create virtual HID devices (for VIA/Vial)
 KERNEL=="uhid", SUBSYSTEM=="misc", MODE="0660", GROUP="input"
+
+# hidraw: allow desktop user / input group to access QAP'LA's virtual raw HID device (VID 1209, PID 4B42)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="4b42", MODE="0660", GROUP="input", TAG+="uaccess"
 
 # evdev: already accessible via input group on most distros
 # If not, uncomment:

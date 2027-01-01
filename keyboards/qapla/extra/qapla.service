@@ -1,7 +1,6 @@
 [Unit]
 Description=QAP'LA — QMK keyboard remapper
-Documentation=https://github.com/marfrit/qapla
-After=systemd-logind.service
+Documentation=https://github.com/marfrit/qmk_firmware/tree/qapla
 
 [Service]
 Type=simple
@@ -13,8 +12,6 @@ RestartSec=3
 #Environment=QAPLA_EVDEV=/dev/input/event3
 
 # Permissions: requires udev rules (99-qapla.rules) and user in 'input' group
-# Alternatively, use AmbientCapabilities for a system service:
-#AmbientCapabilities=CAP_DAC_READ_SEARCH
 
 [Install]
 WantedBy=default.target

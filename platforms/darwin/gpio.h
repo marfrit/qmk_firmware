@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// No GPIO on Linux userspace — custom matrix handles input
+// No GPIO on macOS userspace — custom matrix handles input
 #pragma once
 
 #include <stdint.h>
